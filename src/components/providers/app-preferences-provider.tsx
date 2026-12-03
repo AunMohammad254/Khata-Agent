@@ -10,12 +10,18 @@ interface AppPreferencesContextValue {
   copy: UiCopy;
   toggleTheme: () => void;
   setLanguage: (lang: ScriptLanguage) => void;
+  speakText: (text: string) => void;
+  stopSpeaking: () => void;
+}
+
+interface SpeechContextValue {
   isSpeaking: boolean;
   speakText: (text: string) => void;
   stopSpeaking: () => void;
 }
 
 const AppPreferencesContext = React.createContext<AppPreferencesContextValue | null>(null);
+const SpeechContext = React.createContext<SpeechContextValue | null>(null);
 
 export function AppPreferencesProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = React.useState<ThemeMode>("dark");

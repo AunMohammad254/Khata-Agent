@@ -13,12 +13,51 @@ import type {
   TransactionSource,
 } from "./types";
 
+export const DAILY_METRIC_SHARD_COUNT = 20;
+
 function getDb(db?: Firestore): Firestore {
   return db ?? getAdminDb();
 }
 
 export function todayDateKey(date = new Date()): string {
   return date.toISOString().slice(0, 10);
+}
+
+function emptyDailyMetric(date: string): AdminDailyMetric {
+  return {
+    date,
+    agentRequestsTotal: 0,
+    agentRequestsFailed: 0,
+    rateLimitedRequests: 0,
+    voiceRequests: 0,
+    textRequests: 0,
+    photoImports: 0,
+    creditsRecordedCount: 0,
+    creditsRecordedPKR: 0,
+    paymentsRecordedCount: 0,
+    paymentsRecordedPKR: 0,
+    undoCount: 0,
+    remindersDraftedCount: 0,
+    totalLatencyMs: 0,
+    totalTokens: 0,
+  };
+}
+
+function addMetricDoc(target: AdminDailyMetric, d: Record<string, unknown>): void {
+  target.agentRequestsTotal += Number(d.agentRequestsTotal || 0);
+  target.agentRequestsFailed += Number(d.agentRequestsFailed || 0);
+  target.rateLimitedRequests += Number(d.rateLimitedRequests || 0);
+  target.voiceRequests += Number(d.voiceRequests || 0);
+  target.textRequests += Number(d.textRequests || 0);
+  target.photoImports += Number(d.photoImports || 0);
+  target.creditsRecordedCount += Number(d.creditsRecordedCount || 0);
+  target.creditsRecordedPKR += Number(d.creditsRecordedPKR || 0);
+  target.paymentsRecordedCount += Number(d.paymentsRecordedCount || 0);
+  target.paymentsRecordedPKR += Number(d.paymentsRecordedPKR || 0);
+  target.undoCount += Number(d.undoCount || 0);
+  target.remindersDraftedCount += Number(d.remindersDraftedCount || 0);
+  target.totalLatencyMs += Number(d.totalLatencyMs || 0);
+  target.totalTokens += Number(d.totalTokens || 0);
 }
 
 function getRetentionDays(): number {
@@ -87,7 +126,14 @@ export async function recordAgentTelemetry(
       }
     }
 
-    const dailyRef = db.collection("admin_metrics").doc("daily").collection("days").doc(dateKey);
+    const shardId = String(Math.floor(Math.random() * DAILY_METRIC_SHARD_COUNT));
+    const dailyShardRef = db
+      .collection("admin_metrics")
+      .doc("daily")
+      .collection("days")
+      .doc(dateKey)
+      .collection("shards")
+      .doc(shardId);
     const auditRef = db.collection("admin_audit_logs").doc();
     const shopRef = db.collection("shops").doc(input.shopId);
 
@@ -97,7 +143,7 @@ export async function recordAgentTelemetry(
 
     const batch = db.batch();
     batch.set(
-      dailyRef,
+      dailyShardRef,
       {
         date: dateKey,
         agentRequestsTotal: FieldValue.increment(1),
@@ -195,59 +241,32 @@ export async function getAdminOverview(
     dateKeys.push(todayDateKey(d));
   }
 
-  const [daysSnap, shopsSnap] = await Promise.all([
-    db
-      .collection("admin_metrics")
-      .doc("daily")
-      .collection("days")
-      .where("date", ">=", dateKeys[0])
-      .get(),
+  const daysCol = db.collection("admin_metrics").doc("daily").collection("days");
+  const [legacyDaysSnap, shardSnaps, shopsSnap] = await Promise.all([
+    daysCol.where("date", ">=", dateKeys[0]).get(),
+    Promise.all(dateKeys.map((date) => daysCol.doc(date).collection("shards").get())),
     db.collection("shops").get(),
   ]);
 
-  const byDate = new Map<string, AdminDailyMetric>();
-  for (const doc of daysSnap.docs) {
+  const byDate = new Map<string, AdminDailyMetric>(
+    dateKeys.map((date) => [date, emptyDailyMetric(date)])
+  );
+
+  for (const doc of legacyDaysSnap.docs) {
     const d = doc.data();
     const key = String(d.date || doc.id);
-    byDate.set(key, {
-      date: key,
-      agentRequestsTotal: Number(d.agentRequestsTotal || 0),
-      agentRequestsFailed: Number(d.agentRequestsFailed || 0),
-      rateLimitedRequests: Number(d.rateLimitedRequests || 0),
-      voiceRequests: Number(d.voiceRequests || 0),
-      textRequests: Number(d.textRequests || 0),
-      photoImports: Number(d.photoImports || 0),
-      creditsRecordedCount: Number(d.creditsRecordedCount || 0),
-      creditsRecordedPKR: Number(d.creditsRecordedPKR || 0),
-      paymentsRecordedCount: Number(d.paymentsRecordedCount || 0),
-      paymentsRecordedPKR: Number(d.paymentsRecordedPKR || 0),
-      undoCount: Number(d.undoCount || 0),
-      remindersDraftedCount: Number(d.remindersDraftedCount || 0),
-      totalLatencyMs: Number(d.totalLatencyMs || 0),
-      totalTokens: Number(d.totalTokens || 0),
-    });
+    const bucket = byDate.get(key);
+    if (bucket) addMetricDoc(bucket, d);
   }
 
-  const daily: AdminDailyMetric[] = dateKeys.map(
-    (date) =>
-      byDate.get(date) ?? {
-        date,
-        agentRequestsTotal: 0,
-        agentRequestsFailed: 0,
-        rateLimitedRequests: 0,
-        voiceRequests: 0,
-        textRequests: 0,
-        photoImports: 0,
-        creditsRecordedCount: 0,
-        creditsRecordedPKR: 0,
-        paymentsRecordedCount: 0,
-        paymentsRecordedPKR: 0,
-        undoCount: 0,
-        remindersDraftedCount: 0,
-        totalLatencyMs: 0,
-        totalTokens: 0,
-      }
-  );
+  for (let i = 0; i < dateKeys.length; i++) {
+    const bucket = byDate.get(dateKeys[i])!;
+    for (const doc of shardSnaps[i].docs) {
+      addMetricDoc(bucket, doc.data());
+    }
+  }
+
+  const daily: AdminDailyMetric[] = dateKeys.map((date) => byDate.get(date)!);
 
   const totalsAcc = daily.reduce(
     (acc, m) => ({

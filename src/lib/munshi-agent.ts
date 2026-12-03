@@ -1,4 +1,14 @@
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration, type Part } from "@google/genai";
+import { after } from "next/server";
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type Content,
+  type FunctionDeclaration,
+  type GenerateContentConfig,
+  type GenerateContentResponse,
+  type Part,
+} from "@google/genai";
 import { getAdminDb } from "./firebase-admin";
 import {
   addCredit,
@@ -22,8 +32,29 @@ import type {
   TransactionSource,
 } from "./types";
 
-export const AGENT_MAX_OUTPUT_TOKENS = 1024;
+export const AGENT_MAX_OUTPUT_TOKENS = 320;
 export const PHOTO_OCR_MAX_OUTPUT_TOKENS = 2048;
+
+const VERTEX_CLIENT_TIMEOUT_MS = 12_000;
+const AGENT_CALL_TIMEOUT_MS = 12_000;
+const AGENT_TURN_DEADLINE_MS = 18_000;
+const VISION_CALL_TIMEOUT_MS = 22_000;
+const VISION_TURN_DEADLINE_MS = 25_000;
+const DEFAULT_RETRY_DELAYS_MS = [250, 750];
+
+export interface RetryConfig {
+  maxAttempts?: number;
+  baseDelaysMs?: number[];
+  jitterFactor?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const MUTATING_TOOLS = new Set<ExecutedAction["tool"]>([
+  "add_credit",
+  "record_payment",
+  "create_customer",
+  "undo_last",
+]);
 
 function addUsageMetadata(
   acc: AiTokenUsage,
@@ -53,12 +84,191 @@ export function getVertexAI(): GoogleGenAI {
     vertexai: true,
     project,
     location,
+    httpOptions: {
+      timeout: VERTEX_CLIENT_TIMEOUT_MS,
+    },
   });
   return cachedAi;
 }
 
 export function getGeminiModel(): string {
   return process.env.GEMINI_MODEL || "gemini-3.8-flash";
+}
+
+function buildThinkingConfig(model: string): GenerateContentConfig["thinkingConfig"] {
+  const normalized = model.toLowerCase();
+  // Gemini 3+ models require thinkingLevel (LOW is fastest valid level on gemini-3.8-flash;
+  // thinkingBudget throws 400 on Gemini 3+ and MINIMAL is unsupported on gemini-3.8-flash).
+  if (/gemini-(?:[3-9]|\d{2,})(?:\b|[.-])/.test(normalized)) {
+    return { thinkingLevel: ThinkingLevel.LOW };
+  }
+  if (/gemini-2\.5-flash/.test(normalized)) {
+    return { thinkingBudget: 0 };
+  }
+  return undefined;
+}
+
+function getErrorStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const rec = err as { status?: unknown; code?: unknown; statusCode?: unknown };
+  for (const candidate of [rec.status, rec.statusCode, rec.code]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function isTransientVertexError(err: unknown): boolean {
+  const status = getErrorStatusCode(err);
+  if (status !== undefined) {
+    if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422) {
+      return false;
+    }
+    if (status === 408 || status === 429 || (status >= 500 && status <= 504)) {
+      return true;
+    }
+  }
+
+  if (err instanceof Error) {
+    if (err.name === "TimeoutError" || err.name === "AbortError") {
+      return true;
+    }
+    const msg = err.message || "";
+    if (/\b(400|401|403|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED)\b/i.test(msg)) {
+      return false;
+    }
+    if (
+      /\b(429|500|502|503|504|RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|network|timeout|timed out)\b/i.test(
+        msg
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: {
+    model: string;
+    contents: Content[];
+    config: GenerateContentConfig;
+  },
+  opts: {
+    callTimeoutMs: number;
+    deadlineMs: number;
+    retry?: RetryConfig;
+  }
+): Promise<GenerateContentResponse> {
+  const maxAttempts = Math.max(1, opts.retry?.maxAttempts ?? 3);
+  const baseDelays = opts.retry?.baseDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const jitterFactor = opts.retry?.jitterFactor ?? 0.25;
+  const sleep =
+    opts.retry?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const remainingMs = opts.deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error("Vertex AI request exceeded turn deadline (timeout).");
+    }
+
+    const attemptTimeoutMs = Math.max(1, Math.min(opts.callTimeoutMs, remainingMs));
+    const abortSignal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(attemptTimeoutMs)
+        : undefined;
+
+    try {
+      return await ai.models.generateContent({
+        model: params.model,
+        contents: params.contents,
+        config: {
+          ...params.config,
+          ...(abortSignal ? { abortSignal } : {}),
+        },
+      });
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || !isTransientVertexError(err)) {
+        throw err;
+      }
+
+      const baseDelay = baseDelays[attempt - 1] ?? baseDelays[baseDelays.length - 1] ?? 750;
+      const jitter = jitterFactor > 0 ? Math.round(baseDelay * jitterFactor * Math.random()) : 0;
+      const delayMs = baseDelay + jitter;
+      if (opts.deadlineMs - Date.now() <= delayMs) {
+        throw err;
+      }
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error("Vertex AI request failed.");
+}
+
+function hasCommittedMutation(didWriteOrCreate: boolean, actions: ExecutedAction[]): boolean {
+  return didWriteOrCreate || actions.some((a) => MUTATING_TOOLS.has(a.tool));
+}
+
+function buildDeterministicConfirmation(
+  actions: ExecutedAction[],
+  latestBalances: Map<string, number>
+): { replyUrdu: string; replyRoman: string } {
+  const mutating = actions.filter((a) => MUTATING_TOOLS.has(a.tool));
+  const romanParts: string[] = [];
+  const urduParts: string[] = [];
+
+  for (const a of mutating) {
+    const custName = a.customerName || "Gahak";
+    const custNameUrdu = a.customerName || "گاہک";
+    const amt = typeof a.amount === "number" ? a.amount.toLocaleString("en-PK") : "";
+
+    if (a.tool === "add_credit") {
+      romanParts.push(
+        `${custName} ke Rs ${amt}${a.item ? ` (${a.item})` : ""} udhaar likh diye.`
+      );
+      urduParts.push(
+        `${custNameUrdu} کے ${amt} روپے${a.item ? ` (${a.item})` : ""} ادھار لکھ دیے۔`
+      );
+    } else if (a.tool === "record_payment") {
+      romanParts.push(`${custName} ke Rs ${amt} wapas jama kar liye.`);
+      urduParts.push(`${custNameUrdu} کے ${amt} روپے واپس جمع کر لیے۔`);
+    } else if (a.tool === "create_customer") {
+      romanParts.push(`Naya gahak ${custName} khate mein add kar diya.`);
+      urduParts.push(`نیا گاہک ${custNameUrdu} کھاتے میں شامل کر دیا۔`);
+    } else if (a.tool === "undo_last") {
+      romanParts.push(`Aakhri entry Rs ${amt} (${custName}) wapas kar di gayi hai.`);
+      urduParts.push(`آخری اندراج ${amt} روپے (${custNameUrdu}) واپس کر دیا گیا ہے۔`);
+    }
+  }
+
+  const balEntries = Array.from(latestBalances.entries());
+  if (balEntries.length === 1) {
+    const balStr = balEntries[0][1].toLocaleString("en-PK");
+    romanParts.push(`Ab total Rs ${balStr} baqi hain.`);
+    urduParts.push(`اب کل ${balStr} روپے باقی ہیں۔`);
+  } else if (balEntries.length > 1) {
+    for (const [customerId, bal] of balEntries) {
+      const matched = mutating.find((a) => a.customerId === customerId);
+      const name = matched?.customerName || "Gahak";
+      const balStr = bal.toLocaleString("en-PK");
+      romanParts.push(`${name}: Rs ${balStr} baqi.`);
+      urduParts.push(`${name}: ${balStr} روپے باقی۔`);
+    }
+  }
+
+  return {
+    replyRoman: romanParts.join(" ") || "Entry khate mein mehfooz kar di gayi hai.",
+    replyUrdu: urduParts.join(" ") || "اندراج کھاتے میں محفوظ کر دیا گیا ہے۔",
+  };
 }
 
 const FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
@@ -256,6 +466,17 @@ async function saveSessionHistory(
   }
 }
 
+function scheduleSessionSave(shopId: string, sessionId: string, turns: StoredTurn[]): void {
+  const persist = () => saveSessionHistory(shopId, sessionId, turns);
+  try {
+    after(persist);
+  } catch {
+    void persist().catch(() => {
+      // Non-fatal: history persistence shouldn't break the ledger response
+    });
+  }
+}
+
 function parseTranscriptAndReply(rawText: string): { transcript?: string; reply: string } {
   const trimmed = rawText.trim().replace(/\*\*/g, "");
   const match = trimmed.match(/^\[Heard:\s*([^\]]+)\]\s*\n+([\s\S]+)$/i);
@@ -275,12 +496,15 @@ export async function runMunshiAgent(params: {
   text?: string;
   audio?: { base64: string; mimeType: string };
   aiClient?: GoogleGenAI;
+  retryConfig?: RetryConfig;
 }): Promise<AgentResponse> {
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
     return runMockMunshiAgent(params);
   }
   const ai = params.aiClient ?? getVertexAI();
   const model = getGeminiModel();
+  const thinkingConfig = buildThinkingConfig(model);
+  const turnDeadlineMs = Date.now() + AGENT_TURN_DEADLINE_MS;
   const source: TransactionSource = params.audio ? "voice" : "text";
   const rawInputLabel = params.text?.trim() || "(voice command)";
 
@@ -312,26 +536,51 @@ export async function runMunshiAgent(params: {
   contents.push({ role: "user", parts: userParts });
 
   const executedActions: ExecutedAction[] = [];
+  const latestBalances = new Map<string, number>();
   let lastAmbiguousMatches: DisambiguationOption[] | undefined;
   let lastMissingCustomerName: string | undefined;
   let reminderResult: AgentResponse["reminder"];
   let didWriteOrCreate = false;
+  let usedPartialCommitFallback = false;
 
   const systemInstruction = buildSystemInstruction(params.language, Boolean(params.audio));
   let finalText = "";
   const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
   for (let step = 0; step < 6; step++) {
-    const res = await ai.models.generateContent({
-      model,
-      contents,
-      config: {
-        systemInstruction,
-        temperature: 0.2,
-        maxOutputTokens: AGENT_MAX_OUTPUT_TOKENS,
-        tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
-      },
-    });
+    let res: GenerateContentResponse;
+    try {
+      res = await generateContentWithRetry(
+        ai,
+        {
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            temperature: 0.2,
+            maxOutputTokens: AGENT_MAX_OUTPUT_TOKENS,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
+          },
+        },
+        {
+          callTimeoutMs: AGENT_CALL_TIMEOUT_MS,
+          deadlineMs: turnDeadlineMs,
+          retry: params.retryConfig,
+        }
+      );
+    } catch (err) {
+      if (hasCommittedMutation(didWriteOrCreate, executedActions)) {
+        console.warn(
+          "[munshi-agent] Post-write LLM call failed; returning deterministic confirmation to prevent double-charge:",
+          err instanceof Error ? err.message : err
+        );
+        usedPartialCommitFallback = true;
+        finalText = "";
+        break;
+      }
+      throw err;
+    }
     addUsageMetadata(usage, res.usageMetadata);
 
     const calls = res.functionCalls;
@@ -405,6 +654,7 @@ export async function runMunshiAgent(params: {
               rawInput: rawInputLabel,
             });
             didWriteOrCreate = true;
+            latestBalances.set(result.customer.id, result.customer.balance);
             executedActions.push({
               tool: "add_credit",
               summary: `+Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name}${result.transaction.item ? ` (${result.transaction.item})` : ""}`,
@@ -433,6 +683,7 @@ export async function runMunshiAgent(params: {
               rawInput: rawInputLabel,
             });
             didWriteOrCreate = true;
+            latestBalances.set(result.customer.id, result.customer.balance);
             executedActions.push({
               tool: "record_payment",
               summary: `-Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name} (Wapas)`,
@@ -482,6 +733,7 @@ export async function runMunshiAgent(params: {
             const undone = await undoLastTransaction(params.shopId);
             if (undone.undone) {
               didWriteOrCreate = true;
+              latestBalances.set(undone.customerId, undone.newBalance);
               executedActions.push({
                 tool: "undo_last",
                 summary: `Undo: Rs ${undone.amount.toLocaleString("en-PK")} ${undone.customerName}`,
@@ -541,18 +793,27 @@ export async function runMunshiAgent(params: {
 
   const parsed = parseTranscriptAndReply(finalText);
   const transcript = parsed.transcript || params.text?.trim();
-  const reply =
-    parsed.reply ||
-    (params.language === "urdu"
-      ? "معذرت، بات سمجھ نہیں آئی۔ برائے مہربانی دوبارہ بولیں۔"
-      : "Maazrat, baat samajh nahi aayi. Dobara bol kar batayein.");
+  const committed = hasCommittedMutation(didWriteOrCreate, executedActions);
+  const deterministicFallback =
+    usedPartialCommitFallback || (!parsed.reply && committed)
+      ? buildDeterministicConfirmation(executedActions, latestBalances)
+      : null;
+
+  const reply = deterministicFallback
+    ? params.language === "urdu"
+      ? deterministicFallback.replyUrdu
+      : deterministicFallback.replyRoman
+    : parsed.reply ||
+      (params.language === "urdu"
+        ? "معذرت، بات سمجھ نہیں آئی۔ برائے مہربانی دوبارہ بولیں۔"
+        : "Maazrat, baat samajh nahi aayi. Dobara bol kar batayein.");
 
   const nextTurns: StoredTurn[] = [
     ...history,
     { role: "user", text: transcript || "(voice command)" },
     { role: "model", text: reply },
   ];
-  await saveSessionHistory(params.shopId, params.sessionId, nextTurns);
+  scheduleSessionSave(params.shopId, params.sessionId, nextTurns);
 
   const updatedCustomers = didWriteOrCreate ? await getAllCustomers(params.shopId) : undefined;
 
@@ -560,8 +821,16 @@ export async function runMunshiAgent(params: {
     sessionId: params.sessionId,
     transcript,
     reply,
-    replyUrdu: params.language === "urdu" ? reply : undefined,
-    replyRoman: params.language === "roman" ? reply : undefined,
+    replyUrdu: deterministicFallback
+      ? deterministicFallback.replyUrdu
+      : params.language === "urdu"
+        ? reply
+        : undefined,
+    replyRoman: deterministicFallback
+      ? deterministicFallback.replyRoman
+      : params.language === "roman"
+        ? reply
+        : undefined,
     actions: executedActions,
     disambiguation: !didWriteOrCreate ? lastAmbiguousMatches : undefined,
     createCustomerSuggestion:
@@ -582,6 +851,7 @@ export async function extractLedgerFromImage(params: {
   mimeType: string;
   language: ScriptLanguage;
   aiClient?: GoogleGenAI;
+  retryConfig?: RetryConfig;
 }): Promise<{ rows: ExtractedLedgerRow[]; reply: string; usage: AiTokenUsage }> {
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
     return {
@@ -598,22 +868,26 @@ export async function extractLedgerFromImage(params: {
   }
   const ai = params.aiClient ?? getVertexAI();
   const model = getGeminiModel();
+  const thinkingConfig = buildThinkingConfig(model);
+  const turnDeadlineMs = Date.now() + VISION_TURN_DEADLINE_MS;
   const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
-  const res = await ai.models.generateContent({
-    model,
-    contents: [
-      {
-        role: "user",
-        parts: [
-          {
-            inlineData: {
-              mimeType: params.mimeType || "image/jpeg",
-              data: params.base64,
+  const res = await generateContentWithRetry(
+    ai,
+    {
+      model,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.mimeType || "image/jpeg",
+                data: params.base64,
+              },
             },
-          },
-          {
-            text: `You are reading a photo of a handwritten Pakistani shop khata (credit ledger) page in Urdu, Roman Urdu, or English.
+            {
+              text: `You are reading a photo of a handwritten Pakistani shop khata (credit ledger) page in Urdu, Roman Urdu, or English.
 Extract every legible customer ledger row into JSON.
 Rules:
 - type must be "credit" (udhaar / baqi / diya / debit) or "payment" (wapas / jama / mila / received). Default to "credit" if unclear.
@@ -621,36 +895,43 @@ Rules:
 - customerName should be clean Roman Urdu (e.g. "Ahmed Bhai", "Bilal Tailor") so it's easy to search and edit.
 - item is optional (e.g. "Doodh", "Aata 5kg").
 Return ONLY JSON matching the schema.`,
-          },
-        ],
-      },
-    ],
-    config: {
-      temperature: 0.1,
-      maxOutputTokens: PHOTO_OCR_MAX_OUTPUT_TOKENS,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          rows: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                customerName: { type: Type.STRING },
-                type: { type: Type.STRING, enum: ["credit", "payment"] },
-                amount: { type: Type.INTEGER },
-                item: { type: Type.STRING },
-                note: { type: Type.STRING },
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.1,
+        maxOutputTokens: PHOTO_OCR_MAX_OUTPUT_TOKENS,
+        ...(thinkingConfig ? { thinkingConfig } : {}),
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            rows: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  customerName: { type: Type.STRING },
+                  type: { type: Type.STRING, enum: ["credit", "payment"] },
+                  amount: { type: Type.INTEGER },
+                  item: { type: Type.STRING },
+                  note: { type: Type.STRING },
+                },
+                required: ["customerName", "type", "amount"],
               },
-              required: ["customerName", "type", "amount"],
             },
           },
+          required: ["rows"],
         },
-        required: ["rows"],
       },
     },
-  });
+    {
+      callTimeoutMs: VISION_CALL_TIMEOUT_MS,
+      deadlineMs: turnDeadlineMs,
+      retry: params.retryConfig,
+    }
+  );
   addUsageMetadata(usage, res.usageMetadata);
 
   let rawRows: Array<Record<string, unknown>> = [];

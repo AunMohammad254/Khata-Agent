@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { recordAgentTelemetry } from "@/lib/admin-service";
 import { AuthError, ForbiddenError, requireShopAuth } from "@/lib/auth-server";
+import { runInBackground } from "@/lib/background";
 import { extractLedgerFromImage, runMunshiAgent } from "@/lib/munshi-agent";
 import {
   RateLimitError,
@@ -92,14 +93,17 @@ export async function POST(request: Request) {
         mimeType: imageFile.type || "image/jpeg",
         language,
       });
-      await recordAgentTelemetry({
-        shopId,
-        kind: "agent_call",
-        source: "photo",
-        latencyMs: Date.now() - startedAt,
-        status: "ok",
-        usage: extracted.usage,
-      });
+      const latencyMs = Date.now() - startedAt;
+      runInBackground(() =>
+        recordAgentTelemetry({
+          shopId,
+          kind: "agent_call",
+          source: "photo",
+          latencyMs,
+          status: "ok",
+          usage: extracted.usage,
+        })
+      );
       return NextResponse.json(
         {
           sessionId,
@@ -128,15 +132,18 @@ export async function POST(request: Request) {
       audio,
     });
 
-    await recordAgentTelemetry({
-      shopId,
-      kind: "agent_call",
-      source,
-      latencyMs: Date.now() - startedAt,
-      status: "ok",
-      actions: result.actions,
-      usage: result.usage,
-    });
+    const latencyMs = Date.now() - startedAt;
+    runInBackground(() =>
+      recordAgentTelemetry({
+        shopId,
+        kind: "agent_call",
+        source,
+        latencyMs,
+        status: "ok",
+        actions: result.actions,
+        usage: result.usage,
+      })
+    );
 
     return NextResponse.json(result, { headers: rateHeaders });
   } catch (err) {
@@ -148,14 +155,17 @@ export async function POST(request: Request) {
     }
     if (err instanceof RateLimitError) {
       if (shopId) {
-        await recordAgentTelemetry({
-          shopId,
-          kind: "agent_call",
-          source,
-          latencyMs: Date.now() - startedAt,
-          status: "error",
-          errorCode: "RATE_LIMITED",
-        });
+        const latencyMs = Date.now() - startedAt;
+        runInBackground(() =>
+          recordAgentTelemetry({
+            shopId,
+            kind: "agent_call",
+            source,
+            latencyMs,
+            status: "error",
+            errorCode: "RATE_LIMITED",
+          })
+        );
       }
       return NextResponse.json(
         {
@@ -169,14 +179,17 @@ export async function POST(request: Request) {
     }
     if (isUpstreamRateLimitError(err)) {
       if (shopId) {
-        await recordAgentTelemetry({
-          shopId,
-          kind: "agent_call",
-          source,
-          latencyMs: Date.now() - startedAt,
-          status: "error",
-          errorCode: "UPSTREAM_RATE_LIMITED",
-        });
+        const latencyMs = Date.now() - startedAt;
+        runInBackground(() =>
+          recordAgentTelemetry({
+            shopId,
+            kind: "agent_call",
+            source,
+            latencyMs,
+            status: "error",
+            errorCode: "UPSTREAM_RATE_LIMITED",
+          })
+        );
       }
       const retryAfterSec = 30;
       return NextResponse.json(
@@ -190,14 +203,18 @@ export async function POST(request: Request) {
       );
     }
     if (shopId) {
-      await recordAgentTelemetry({
-        shopId,
-        kind: "agent_call",
-        source,
-        latencyMs: Date.now() - startedAt,
-        status: "error",
-        errorCode: err instanceof Error ? err.name || err.message : "AGENT_ERROR",
-      });
+      const latencyMs = Date.now() - startedAt;
+      const errorCode = err instanceof Error ? err.name || err.message : "AGENT_ERROR";
+      runInBackground(() =>
+        recordAgentTelemetry({
+          shopId,
+          kind: "agent_call",
+          source,
+          latencyMs,
+          status: "error",
+          errorCode,
+        })
+      );
     }
     console.error("[/api/agent] Error:", err);
     return NextResponse.json(

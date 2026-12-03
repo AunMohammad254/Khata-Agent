@@ -2,7 +2,8 @@
 
 **DevFest Pakistan Buildathon '26** · *Targets: Main Prize · Best Local Solution · Accessibility & Inclusion*
 
-**Live Cloud Run App:** https://khata-agent-1048206431684.asia-south1.run.app
+**Live App (Cloudflare Edge):** https://munshi.khata-agent.workers.dev  
+**Cloud Run Origin (`asia-south1`):** https://khata-agent-1048206431684.asia-south1.run.app
 
 ---
 
@@ -139,11 +140,15 @@ GitHub Actions workflows in `.github/workflows/`:
 gcloud builds submit --project <PROJECT_ID> --region asia-south1 --config cloudbuild.yaml \
   --substitutions="_IMAGE=asia-south1-docker.pkg.dev/<PROJECT_ID>/khata-agent/web:v1,_NEXT_PUBLIC_FIREBASE_API_KEY=...,_NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=...,_NEXT_PUBLIC_FIREBASE_PROJECT_ID=<PROJECT_ID>,_NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=...,_NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=...,_NEXT_PUBLIC_FIREBASE_APP_ID=..." .
 
-# 2. Deploy to Cloud Run
+# 2. Deploy to Cloud Run (Warm Production Profile)
 gcloud run deploy khata-agent --project <PROJECT_ID> --region asia-south1 \
   --image asia-south1-docker.pkg.dev/<PROJECT_ID>/khata-agent/web:v1 \
-  --allow-unauthenticated --port 8080 --memory 512Mi \
-  --set-env-vars "GOOGLE_CLOUD_PROJECT=<PROJECT_ID>,GOOGLE_CLOUD_LOCATION=global,GEMINI_MODEL=gemini-3.8-flash,ADMIN_ALLOWLIST_EMAILS=<YOUR_EMAIL>"
+  --allow-unauthenticated --port 8080 \
+  --execution-environment gen2 --cpu 2 --memory 1Gi \
+  --cpu-boost --min-instances 1 --max-instances 20 \
+  --concurrency 25 --timeout 60s --no-cpu-throttling \
+  --startup-probe "httpGet.path=/api/health,httpGet.port=8080,initialDelaySeconds=1,periodSeconds=2,timeoutSeconds=2,failureThreshold=15" \
+  --update-env-vars "GOOGLE_CLOUD_PROJECT=<PROJECT_ID>,GOOGLE_CLOUD_LOCATION=global,GEMINI_MODEL=gemini-3.8-flash,KEEP_ALIVE_TIMEOUT=65000,NODE_OPTIONS=--max-old-space-size=768,AUDIT_RETENTION_DAYS=90,ADMIN_ALLOWLIST_EMAILS=<YOUR_EMAIL>"
 ```
 
 After deploying, add your `*.run.app` hostname once under **Firebase Console → Authentication → Settings → Authorized domains** so Google Sign-In works on mobile and desktop browsers.

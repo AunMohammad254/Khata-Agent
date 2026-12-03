@@ -64,15 +64,28 @@ jobs:
           image: ${{ env.IMAGE }}
           flags: >-
             --allow-unauthenticated
-            --set-env-vars=GOOGLE_CLOUD_PROJECT=${{ vars.GOOGLE_CLOUD_PROJECT || 'khata-agent-516521' }},GOOGLE_CLOUD_LOCATION=${{ vars.GOOGLE_CLOUD_LOCATION || 'global' }},GEMINI_MODEL=${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }},ADMIN_ALLOWLIST_EMAILS=${{ vars.ADMIN_ALLOWLIST_EMAILS || '' }}
+            --execution-environment=gen2
+            --cpu=2
+            --memory=1Gi
+            --cpu-boost
+            --min-instances=1
+            --max-instances=20
+            --concurrency=25
+            --timeout=60s
+            --no-cpu-throttling
+            --startup-probe=httpGet.path=/api/health,httpGet.port=8080,initialDelaySeconds=1,periodSeconds=2,timeoutSeconds=2,failureThreshold=15
+            --update-env-vars=GOOGLE_CLOUD_PROJECT=${{ vars.GOOGLE_CLOUD_PROJECT || 'khata-agent-516521' }},GOOGLE_CLOUD_LOCATION=${{ vars.GOOGLE_CLOUD_LOCATION || 'global' }},GEMINI_MODEL=${{ vars.GEMINI_MODEL || 'gemini-3.8-flash' }},KEEP_ALIVE_TIMEOUT=65000,NODE_OPTIONS=--max-old-space-size=768,AUDIT_RETENTION_DAYS=90,ADMIN_ALLOWLIST_EMAILS=${{ vars.ADMIN_ALLOWLIST_EMAILS || '' }}
 
       - name: Post-deploy health and auth guard smoke check
         env:
           SERVICE_URL: ${{ steps.deploy.outputs.url }}
         run: |
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$SERVICE_URL/api/health")" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' "$SERVICE_URL/")" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' "$SERVICE_URL/manifest.json")" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' "$SERVICE_URL/api/customers")" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' "$SERVICE_URL/api/admin/overview")" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SERVICE_URL/api/agent")" = "401"
+          curl -s -o /dev/null -w "Warm TTFB (/): %{time_starttransfer}s | Total: %{time_total}s\n" "$SERVICE_URL/"
+          curl -s -o /dev/null -w "Warm TTFB (/api/health): %{time_starttransfer}s | Total: %{time_total}s\n" "$SERVICE_URL/api/health"
           echo "Cloud Run service verified at $SERVICE_URL"

@@ -13,7 +13,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { useAppPreferences } from "@/components/providers/app-preferences-provider";
+import { useAppPreferences, useSpeech } from "@/components/providers/app-preferences-provider";
 import { MorphingDynamicIsland, type IslandState } from "@/components/ui/morphing-dynamic-island";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
 import type { AgentResponse } from "@/lib/types";
@@ -23,7 +23,8 @@ interface VoiceStageOverlayProps {
   open: boolean;
   orbMode: VoiceOrbMode;
   audioLevelRef: React.MutableRefObject<number>;
-  recordingSeconds: number;
+  recordingStartedAt?: number | null;
+  recordingSeconds?: number;
   response: AgentResponse | null;
   error: string | null;
   onClose: () => void;
@@ -34,10 +35,52 @@ interface VoiceStageOverlayProps {
   onUndo: () => void;
 }
 
+function formatElapsed(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const mm = String(Math.floor(safe / 60)).padStart(2, "0");
+  const ss = String(safe % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+const RecordingTimer = React.memo(function RecordingTimer({
+  startedAt,
+  fallbackSeconds,
+  suffix,
+}: {
+  startedAt: number | null;
+  fallbackSeconds?: number;
+  suffix: string;
+}) {
+  const computeSeconds = React.useCallback(() => {
+    if (typeof startedAt === "number") {
+      return Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    }
+    return fallbackSeconds ?? 0;
+  }, [startedAt, fallbackSeconds]);
+
+  const [elapsed, setElapsed] = React.useState<number>(computeSeconds);
+
+  React.useEffect(() => {
+    setElapsed(computeSeconds());
+    if (typeof startedAt !== "number") return;
+    const id = setInterval(() => {
+      setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [startedAt, computeSeconds]);
+
+  return (
+    <p className="ltr-nums mt-0.5 text-xs text-muted-foreground">
+      {formatElapsed(elapsed)} · {suffix}
+    </p>
+  );
+});
+
 export function VoiceStageOverlay({
   open,
   orbMode,
   audioLevelRef,
+  recordingStartedAt = null,
   recordingSeconds,
   response,
   error,
@@ -48,7 +91,8 @@ export function VoiceStageOverlay({
   onQuickFollowUp,
   onUndo,
 }: VoiceStageOverlayProps) {
-  const { copy, isSpeaking, speakText, stopSpeaking } = useAppPreferences();
+  const { copy } = useAppPreferences();
+  const { isSpeaking, speakText, stopSpeaking } = useSpeech();
   const [islandExpanded, setIslandExpanded] = React.useState(false);
 
   React.useEffect(() => {
@@ -70,12 +114,9 @@ export function VoiceStageOverlay({
           : "complete"
         : "idle";
 
-  const mm = String(Math.floor(recordingSeconds / 60)).padStart(2, "0");
-  const ss = String(recordingSeconds % 60).padStart(2, "0");
-
   const islandTitle =
     orbMode === "listening"
-      ? `${copy.listening} · ${mm}:${ss}`
+      ? copy.listening
       : orbMode === "thinking"
         ? copy.thinking
         : writeActions.length > 0
@@ -193,7 +234,6 @@ export function VoiceStageOverlay({
                 audioLevelRef={audioLevelRef}
                 variant="stage"
                 label={stageLabel}
-                hint={orbMode === "listening" ? `${mm}:${ss} · ${copy.tapToStop}` : undefined}
                 onTap={() => {
                   if (orbMode === "listening") {
                     onStopAndSend();
@@ -203,6 +243,14 @@ export function VoiceStageOverlay({
                   }
                 }}
               />
+
+              {orbMode === "listening" && (
+                <RecordingTimer
+                  startedAt={recordingStartedAt}
+                  fallbackSeconds={recordingSeconds}
+                  suffix={copy.tapToStop}
+                />
+              )}
 
               {orbMode === "listening" && (
                 <div className="mt-4 flex items-center gap-2.5">

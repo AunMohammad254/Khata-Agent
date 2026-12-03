@@ -22,13 +22,17 @@ const {
 } = await import("../ledger-service.ts");
 
 const {
+  DAILY_METRIC_SHARD_COUNT,
   getAdminOverview,
   listAdminAuditLogs,
   listAdminShops,
   recordAdminAction,
   recordAgentTelemetry,
+  todayDateKey,
   updateShopStatus,
 } = await import("../admin-service.ts");
+
+const { runInBackground } = await import("../background.ts");
 
 beforeEach(() => {
   resetFirebaseMocks();
@@ -232,5 +236,83 @@ describe("admin-service telemetry, rollups, shop suspension & audit logs", () =>
 
     const adminOnly = await listAdminAuditLogs({ kind: "admin_action" }, fakeDb.asFirestore());
     assert.equal(adminOnly.logs.length, 2);
+  });
+
+  it("shards daily metric writes (no single hot doc) and aggregates shards + legacy docs in overview", async () => {
+    const db = fakeDb.asFirestore();
+    const dateKey = todayDateKey();
+
+    for (let i = 0; i < 40; i++) {
+      await recordAgentTelemetry(
+        {
+          shopId: "shop-a",
+          kind: "agent_call",
+          source: "text",
+          latencyMs: 100,
+          status: "ok",
+          actions: [{ tool: "add_credit", summary: "+10", amount: 10, type: "credit" }],
+        },
+        db
+      );
+    }
+
+    const legacyPath = `admin_metrics/daily/days/${dateKey}`;
+    const shardPrefix = `${legacyPath}/shards/`;
+    const shardPaths = [...fakeDb.store.keys()].filter((k) => k.startsWith(shardPrefix));
+
+    // Writes never touch the single legacy daily doc
+    assert.equal(fakeDb.store.has(legacyPath), false);
+    // Writes are spread across multiple shards within [0, DAILY_METRIC_SHARD_COUNT)
+    assert.ok(shardPaths.length > 1, `expected >1 shard, got ${shardPaths.length}`);
+    for (const p of shardPaths) {
+      const id = Number(p.slice(shardPrefix.length));
+      assert.ok(Number.isInteger(id) && id >= 0 && id < DAILY_METRIC_SHARD_COUNT);
+    }
+    const shardTotal = shardPaths.reduce(
+      (s, p) => s + Number(fakeDb.store.get(p)?.agentRequestsTotal || 0),
+      0
+    );
+    assert.equal(shardTotal, 40);
+
+    // Pre-existing legacy (unsharded) doc for today must still be counted
+    await db.collection("admin_metrics").doc("daily").collection("days").doc(dateKey).set({
+      date: dateKey,
+      agentRequestsTotal: 5,
+      agentRequestsFailed: 1,
+      creditsRecordedPKR: 1000,
+      totalLatencyMs: 500,
+    });
+
+    const overview = await getAdminOverview(7, db);
+    assert.equal(overview.totals.agentRequestsTotal, 45);
+    assert.equal(overview.totals.agentRequestsFailed, 1);
+    assert.equal(overview.totals.creditsRecordedPKR, 40 * 10 + 1000);
+    assert.equal(overview.daily.length, 7);
+    const today = overview.daily[overview.daily.length - 1];
+    assert.equal(today.date, dateKey);
+    assert.equal(today.agentRequestsTotal, 45);
+    assert.equal(today.creditsRecordedCount, 40);
+    assert.equal(overview.totals.avgLatencyMs, Math.round((40 * 100 + 500) / 45));
+  });
+});
+
+describe("runInBackground", () => {
+  it("runs the task outside a Next.js request scope and never throws", async () => {
+    let ran = false;
+    runInBackground(async () => {
+      ran = true;
+    });
+    assert.doesNotThrow(() =>
+      runInBackground(async () => {
+        throw new Error("boom");
+      })
+    );
+    assert.doesNotThrow(() =>
+      runInBackground(() => {
+        throw new Error("sync boom");
+      })
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ran, true);
   });
 });

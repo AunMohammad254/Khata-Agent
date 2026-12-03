@@ -19,16 +19,31 @@ export interface VoiceOrbProps {
   onHoldStart?: () => void;
   onHoldEnd?: () => void;
   disabled?: boolean;
+  paused?: boolean;
   className?: string;
 }
 
 const BARS = 24;
 const HOLD_THRESHOLD_MS = 280;
+const DOCK_CORE_BARS = [0.45, 0.85, 1, 0.72, 0.45];
+const STAGE_CORE_BARS = [0.35, 0.65, 0.95, 0.58, 1, 0.78, 0.48, 0.82, 0.4];
+
+function getHaloGradient(mode: VoiceOrbMode): string {
+  if (mode === "thinking") {
+    return "radial-gradient(circle, rgba(56,189,248,0.48) 0%, rgba(16,185,129,0.26) 44%, transparent 72%)";
+  }
+  if (mode === "listening") {
+    return "radial-gradient(circle, rgba(34,211,238,0.52) 0%, rgba(16,185,129,0.28) 44%, transparent 72%)";
+  }
+  return "radial-gradient(circle, rgba(16,185,129,0.48) 0%, rgba(20,184,166,0.22) 45%, transparent 72%)";
+}
 
 /**
  * Adapted from 21st.dev Voice Orb (#47299 by sarmaasis / Caliper UI):
- * Writes audio levels directly to CSS variables inside requestAnimationFrame
- * so 60fps ring breathing & waveform bars cause zero React re-renders.
+ * Runs requestAnimationFrame ONLY when active (non-idle, unpaused, visible,
+ * and motion-enabled) and mutates target element transforms/opacity directly
+ * via refs so idle state consumes 0 JS frames/sec and active frames avoid
+ * subtree CSS variable invalidation.
  */
 export function VoiceOrb({
   mode,
@@ -42,60 +57,149 @@ export function VoiceOrb({
   onHoldStart,
   onHoldEnd,
   disabled = false,
+  paused = false,
   className,
 }: VoiceOrbProps) {
-  const rootRef = React.useRef<HTMLDivElement>(null);
+  const haloRef = React.useRef<HTMLSpanElement>(null);
+  const outerRingRef = React.useRef<HTMLSpanElement>(null);
+  const innerRingRef = React.useRef<HTMLSpanElement>(null);
+  const coreRef = React.useRef<HTMLSpanElement>(null);
+  const coreBarRefs = React.useRef<Array<HTMLSpanElement | null>>([]);
+  const waveBarRefs = React.useRef<Array<HTMLSpanElement | null>>([]);
   const pressStartRef = React.useRef<number | null>(null);
   const holdTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const isHoldingRef = React.useRef(false);
 
+  const isDock = variant === "dock";
+  const coreBars = isDock ? DOCK_CORE_BARS : STAGE_CORE_BARS;
+
   React.useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
+    const applyLevel = (lvl: number) => {
+      if (haloRef.current) {
+        haloRef.current.style.transform = `scale(${(0.85 + lvl * 0.45).toFixed(3)})`;
+      }
+      if (outerRingRef.current) {
+        outerRingRef.current.style.transform = `scale(${(1 + lvl * 0.14).toFixed(3)})`;
+        outerRingRef.current.style.opacity = (0.32 + lvl * 0.68).toFixed(3);
+      }
+      if (innerRingRef.current) {
+        innerRingRef.current.style.transform = `scale(${(1 + lvl * 0.22).toFixed(3)})`;
+      }
+      if (coreRef.current) {
+        coreRef.current.style.transform = `scale(${(1 + lvl * 0.14).toFixed(3)})`;
+      }
+      for (let i = 0; i < coreBars.length; i++) {
+        const barEl = coreBarRefs.current[i];
+        if (!barEl) continue;
+        const base = coreBars[i];
+        barEl.style.transform = `scaleY(${(base * 0.45 + lvl * base * 0.65).toFixed(3)})`;
+      }
+    };
+
+    const applyStaticWaveform = (lvl: number, isIdle: boolean) => {
+      if (!showWaveform) return;
+      for (let i = 0; i < BARS; i++) {
+        const barEl = waveBarRefs.current[i];
+        if (!barEl) continue;
+        const envelope = Math.sin((i / (BARS - 1)) * Math.PI);
+        const barVal = isIdle ? 0.12 + envelope * 0.14 : 0.12 + lvl * (0.45 + envelope * 0.55);
+        barEl.style.transform = `scaleY(${barVal.toFixed(3)})`;
+      }
+    };
+
     const reduce =
       typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+    const restLevel = mode === "idle" ? 0.08 : 0.38;
+
+    // Zero JS rAF work when idle, paused, or prefers-reduced-motion is active.
+    if (mode === "idle" || paused || reduce) {
+      applyLevel(mode === "idle" ? 0.08 : restLevel);
+      applyStaticWaveform(restLevel, mode === "idle");
+      return;
+    }
+
     let raf = 0;
-    let level = 0;
-    const start = performance.now();
+    let level = 0.12;
+    let start = performance.now();
 
     const loop = (now: number) => {
+      if (typeof document !== "undefined" && document.hidden) {
+        raf = 0;
+        return;
+      }
+
       const t = (now - start) / 1000;
       const liveMic = audioLevelRef ? Math.min(1, Math.max(0, audioLevelRef.current)) : 0;
 
-      let target = 0.08 + 0.06 * Math.abs(Math.sin(t * 1.4));
+      let target = 0.38;
       if (mode === "listening") {
-        target = liveMic > 0.03 ? 0.25 + liveMic * 0.75 : 0.35 + 0.32 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.2 + 1));
+        target =
+          liveMic > 0.03
+            ? 0.25 + liveMic * 0.75
+            : 0.35 + 0.32 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.2 + 1));
       } else if (mode === "thinking") {
         target = 0.38 + 0.18 * Math.sin(t * 4.2);
       } else if (mode === "speaking") {
         target = 0.42 + 0.46 * Math.abs(Math.sin(t * 5.2) * Math.sin(t * 1.9));
       }
 
-      const desired = reduce ? (mode === "idle" ? 0.05 : 0.38) : target;
-      level += (desired - level) * 0.16;
-      el.style.setProperty("--lvl", level.toFixed(3));
+      level += (target - level) * 0.16;
+      applyLevel(level);
 
       if (showWaveform) {
-        const speed = mode === "speaking" ? 6.2 : mode === "listening" ? 4.4 : mode === "thinking" ? 3.5 : 1.5;
+        const speed = mode === "speaking" ? 6.2 : mode === "listening" ? 4.4 : 3.5;
         for (let i = 0; i < BARS; i++) {
+          const barEl = waveBarRefs.current[i];
+          if (!barEl) continue;
           const envelope = Math.sin((i / (BARS - 1)) * Math.PI);
           const wave = Math.abs(Math.sin(t * speed + i * 0.52)) * 0.72 + 0.28;
-          const barVal =
-            mode === "idle"
-              ? 0.12 + envelope * 0.14
-              : 0.12 + level * wave * (0.45 + envelope * 0.55);
-          el.style.setProperty(`--b${i}`, barVal.toFixed(3));
+          const barVal = 0.12 + level * wave * (0.45 + envelope * 0.55);
+          barEl.style.transform = `scaleY(${barVal.toFixed(3)})`;
         }
       }
 
       raf = requestAnimationFrame(loop);
     };
 
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [mode, audioLevelRef, showWaveform]);
+    const startLoop = () => {
+      if (raf || (typeof document !== "undefined" && document.hidden)) return;
+      start = performance.now();
+      raf = requestAnimationFrame(loop);
+    };
+
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+
+    if (typeof document === "undefined" || !document.hidden) {
+      startLoop();
+    }
+
+    return () => {
+      stopLoop();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [mode, paused, audioLevelRef, showWaveform, coreBars]);
 
   const clearHoldTimer = () => {
     if (holdTimerRef.current) {

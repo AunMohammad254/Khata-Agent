@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { recordAgentTelemetry } from "@/lib/admin-service";
 import { AuthError, ForbiddenError, requireShopAuth } from "@/lib/auth-server";
+import { runInBackground } from "@/lib/background";
 import { importLedgerRows, listCustomersWithSummary } from "@/lib/ledger-service";
 import type { ExtractedLedgerRow } from "@/lib/types";
 
@@ -26,16 +27,19 @@ export async function POST(request: Request) {
       .filter((r) => r.type === "payment")
       .reduce((s, r) => s + (Number(r.amount) || 0), 0);
 
-    await recordAgentTelemetry({
-      shopId: auth.shopId,
-      kind: "photo_import",
-      source: "photo",
-      latencyMs: Date.now() - startedAt,
-      status: "ok",
-      importedCount: result.importedCount,
-      importedCreditPKR: creditPKR,
-      importedPaymentPKR: paymentPKR,
-    });
+    const latencyMs = Date.now() - startedAt;
+    runInBackground(() =>
+      recordAgentTelemetry({
+        shopId: auth.shopId,
+        kind: "photo_import",
+        source: "photo",
+        latencyMs,
+        status: "ok",
+        importedCount: result.importedCount,
+        importedCreditPKR: creditPKR,
+        importedPaymentPKR: paymentPKR,
+      })
+    );
 
     return NextResponse.json({ ...result, ...summary });
   } catch (err) {
