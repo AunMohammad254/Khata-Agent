@@ -6,7 +6,9 @@ import { installFirebaseAdminMock, resetFirebaseMocks } from "../../test/mock-fi
 installFirebaseAdminMock();
 
 const { seedDemoDukaan, findCustomer } = await import("../ledger-service.ts");
-const { extractLedgerFromImage, runMunshiAgent } = await import("../munshi-agent.ts");
+const { AGENT_MAX_OUTPUT_TOKENS, extractLedgerFromImage, runMunshiAgent } = await import(
+  "../munshi-agent.ts"
+);
 
 const originalMockFlag = process.env.MUNSHI_MOCK_AI;
 
@@ -243,7 +245,7 @@ describe("runMunshiAgent (deterministic mocked Vertex AI)", () => {
     });
 
     assert.equal(configs.length, 2);
-    assert.equal(configs[0].maxOutputTokens, 1024);
+    assert.equal(configs[0].maxOutputTokens, AGENT_MAX_OUTPUT_TOKENS);
     assert.deepEqual(res.usage, {
       promptTokens: 300,
       outputTokens: 50,

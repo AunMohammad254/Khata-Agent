@@ -114,14 +114,30 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       copy: COPY[language],
       toggleTheme,
       setLanguage,
-      isSpeaking,
       speakText,
       stopSpeaking,
     }),
-    [theme, language, toggleTheme, setLanguage, isSpeaking, speakText, stopSpeaking]
+    [theme, language, toggleTheme, setLanguage, speakText, stopSpeaking]
   );
 
-  return <AppPreferencesContext.Provider value={value}>{children}</AppPreferencesContext.Provider>;
+  // Speech state lives in its own context so isSpeaking changes don't
+  // re-render every useAppPreferences consumer.
+  const speechValue = React.useMemo<SpeechContextValue>(
+    () => ({ isSpeaking, speakText, stopSpeaking }),
+    [isSpeaking, speakText, stopSpeaking]
+  );
+
+  return (
+    <AppPreferencesContext.Provider value={value}>
+      <SpeechContext.Provider value={speechValue}>{children}</SpeechContext.Provider>
+    </AppPreferencesContext.Provider>
+  );
+}
+
+export function useSpeech() {
+  const ctx = React.useContext(SpeechContext);
+  if (!ctx) throw new Error("useSpeech must be used within AppPreferencesProvider");
+  return ctx;
 }
 
 export function useAppPreferences() {

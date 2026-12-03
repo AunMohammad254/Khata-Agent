@@ -253,7 +253,6 @@ export function VoiceOrb({
     }
   };
 
-  const isDock = variant === "dock";
   const coreGradient =
     mode === "thinking"
       ? "from-amber-200 via-emerald-400 to-sky-500 shadow-sky-500/35"
@@ -263,9 +262,8 @@ export function VoiceOrb({
 
   return (
     <div
-      ref={rootRef}
       className={cn(
-        "flex flex-col items-center text-center text-foreground [--lvl:0.1]",
+        "flex flex-col items-center text-center text-foreground",
         className
       )}
     >
@@ -284,66 +282,64 @@ export function VoiceOrb({
       >
         {/* Ambient luminous halo */}
         <span
+          ref={haloRef}
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute inset-0 rounded-full bg-gradient-to-br blur-2xl transition-opacity duration-300",
             coreGradient,
             mode === "idle" ? "opacity-35" : "opacity-60"
           )}
-          style={{ transform: "scale(calc(0.85 + var(--lvl) * 0.45))" }}
         />
 
         {/* Outer breathing acoustic ring */}
         <span
+          ref={outerRingRef}
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute rounded-full border border-emerald-400/30",
             isDock ? "-inset-1.5" : "inset-3"
           )}
-          style={{
-            transform: "scale(calc(1 + var(--lvl) * 0.14))",
-            opacity: "calc(0.32 + var(--lvl) * 0.68)",
-          }}
         />
 
         {/* Inner acoustic ring */}
         <span
+          ref={innerRingRef}
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute rounded-full border border-teal-300/35",
             isDock ? "inset-0" : "inset-8"
           )}
-          style={{ transform: "scale(calc(1 + var(--lvl) * 0.22))" }}
         />
 
         {/* Core liquid glass sphere */}
         <span
+          ref={coreRef}
           aria-hidden="true"
           className={cn(
             "relative grid place-items-center rounded-full bg-gradient-to-br shadow-xl ring-1 ring-white/35 transition-[filter] duration-300 group-hover:brightness-110 group-active:scale-95",
             coreGradient,
             isDock ? "size-[68px]" : "size-32 sm:size-36"
           )}
-          style={{
-            transform: "scale(calc(1 + var(--lvl) * 0.14))",
-          }}
         >
           {/* Specular glass top-left highlight */}
           <span className="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(circle_at_30%_24%,rgba(255,255,255,0.68),transparent_48%)]" />
 
           {/* Embedded live waveform glyph inside core */}
           <span className="relative z-10 flex items-center gap-[3px]" aria-hidden="true">
-            {(isDock ? [0.45, 0.85, 1, 0.72, 0.45] : [0.35, 0.65, 0.95, 0.58, 1, 0.78, 0.48, 0.82, 0.4]).map(
+            {coreBars.map(
               (base, i) => (
                 <span
                   key={i}
+                  ref={(el) => {
+                    coreBarRefs.current[i] = el;
+                  }}
                   className={cn(
                     "rounded-full bg-emerald-950/90 transition-transform duration-150",
                     isDock ? "w-[2.5px]" : "w-[3px]"
                   )}
                   style={{
                     height: isDock ? 22 : 34,
-                    transform: `scaleY(calc(${(base * 0.45).toFixed(2)} + var(--lvl) * ${(base * 0.65).toFixed(2)}))`,
+                    transform: `scaleY(${(base * 0.45).toFixed(3)})`,
                   }}
                 />
               )
@@ -357,6 +353,9 @@ export function VoiceOrb({
           {Array.from({ length: BARS }, (_, i) => (
             <span
               key={i}
+              ref={(el) => {
+                waveBarRefs.current[i] = el;
+              }}
               className={cn(
                 "w-[3px] origin-center rounded-full transition-colors duration-300",
                 mode === "idle"
@@ -365,7 +364,7 @@ export function VoiceOrb({
                     ? "bg-sky-400/80"
                     : "bg-emerald-400"
               )}
-              style={{ height: 34, transform: `scaleY(var(--b${i}, 0.12))` }}
+              style={{ height: 34, transform: "scaleY(0.12)" }}
             />
           ))}
         </div>
