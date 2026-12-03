@@ -46,6 +46,7 @@ const { HomeDashboard } = await import("../khata/home-dashboard.tsx");
 const { AdminOverviewView } = await import("../admin/admin-overview-view.tsx");
 const { AdminShopsView } = await import("../admin/admin-shops-view.tsx");
 const { AdminAuditView } = await import("../admin/admin-audit-view.tsx");
+const { default: PrivacyPolicyPage } = await import("../../app/privacy/page.tsx");
 
 function wrap(ui: React.ReactElement) {
   return render(<AppPreferencesProvider>{ui}</AppPreferencesProvider>);
@@ -163,12 +164,25 @@ describe("21st.dev UI Primitives", () => {
 });
 
 describe("Khata Feature Screens & Accessibility", () => {
-  it("SignInScreen toggles Roman/Urdu RTL and Dark/Light theme", () => {
-    const { getByText, getByLabelText } = wrap(<SignInScreen />);
+  it("SignInScreen toggles Roman/Urdu RTL, Dark/Light theme, and links to Privacy Policy", () => {
+    const { getByText, getByLabelText, getByRole } = wrap(<SignInScreen />);
+    const privacyLink = getByRole("link", { name: "Privacy Policy" });
+    assert.equal(privacyLink.getAttribute("href"), "/privacy");
     fireEvent.click(getByText("اردو"));
     assert.equal(document.documentElement.dir, "rtl");
     fireEvent.click(getByLabelText("Toggle theme"));
     assert.equal(document.documentElement.classList.contains("dark"), false);
+  });
+
+  it("PrivacyPolicyPage renders Google data disclosure, back link, and contact email", () => {
+    const { getByRole, getByText } = render(<PrivacyPolicyPage />);
+    assert.ok(getByRole("heading", { name: "Privacy Policy" }));
+    assert.equal(getByRole("link", { name: /Back to Khata Agent/i }).getAttribute("href"), "/");
+    assert.ok(getByText(/Google Account Information/i));
+    assert.equal(
+      getByRole("link", { name: "aunmohammad254@gmail.com" }).getAttribute("href"),
+      "mailto:aunmohammad254@gmail.com"
+    );
   });
 
   it("KeyboardDrawer submits quick example and typed text", () => {

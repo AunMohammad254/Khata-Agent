@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { Camera, MessageCircle, Mic, Moon, Sun } from "lucide-react";
 import { useAppPreferences } from "@/components/providers/app-preferences-provider";
 import { useAuth } from "@/components/providers/auth-provider";
@@ -133,8 +134,15 @@ export function SignInScreen() {
         </div>
       </main>
 
-      <footer className="relative z-10 text-center text-[11px] text-muted-foreground">
-        Powered by Vertex AI · Firestore · DevFest Pakistan &apos;26
+      <footer className="relative z-10 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-center text-[11px] text-muted-foreground">
+        <span>Powered by Vertex AI · Firestore · DevFest Pakistan &apos;26</span>
+        <span aria-hidden="true">·</span>
+        <Link
+          href="/privacy"
+          className="underline decoration-muted-foreground/50 underline-offset-4 transition hover:text-foreground"
+        >
+          Privacy Policy
+        </Link>
       </footer>
     </div>
   );
