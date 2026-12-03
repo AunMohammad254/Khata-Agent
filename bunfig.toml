@@ -1,0 +1,9 @@
+[test]
+root = "src"
+preload = ["./src/test/setup.ts"]
+coverageDir = "coverage"
+coveragePathIgnorePatterns = [
+  "src/test/**",
+  "e2e/**",
+  "scripts/**"
+]

@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "bun:test";
+import { installFirebaseAdminMock, resetFirebaseMocks } from "../../../test/mock-firebase.ts";
+
+installFirebaseAdminMock();
+
+const { POST: postAgent } = await import("../agent/route.ts");
+const { GET: getCustomers } = await import("../customers/route.ts");
+const { GET: getCustomerById, PATCH: patchCustomerById } = await import("../customers/[id]/route.ts");
+const { POST: postDemoSeed } = await import("../demo/seed/route.ts");
+const { POST: postLedgerImport } = await import("../ledger/import/route.ts");
+const { GET: getAdminOverview } = await import("../admin/overview/route.ts");
+const { GET: getAdminShops } = await import("../admin/shops/route.ts");
+const { PATCH: patchAdminShop } = await import("../admin/shops/[shopId]/route.ts");
+const { GET: getAdminAudit } = await import("../admin/audit/route.ts");
+
+const prevMock = process.env.MUNSHI_MOCK_AI;
+const prevAllowEmails = process.env.ADMIN_ALLOWLIST_EMAILS;
+
+beforeEach(() => {
+  resetFirebaseMocks();
+  process.env.MUNSHI_MOCK_AI = "true";
+  process.env.ADMIN_ALLOWLIST_EMAILS = "aunmohammad254@gmail.com";
+});
+
+afterEach(() => {
+  if (prevMock === undefined) delete process.env.MUNSHI_MOCK_AI;
+  else process.env.MUNSHI_MOCK_AI = prevMock;
+  if (prevAllowEmails === undefined) delete process.env.ADMIN_ALLOWLIST_EMAILS;
+  else process.env.ADMIN_ALLOWLIST_EMAILS = prevAllowEmails;
+});
+
+function authHeaders(token = "shop-token-a", extra?: Record<string, string>) {
+  return { Authorization: `Bearer ${token}`, ...extra };
+}
+
+describe("Shop & Agent API routes", () => {
+  it("enforces 401 when unauthenticated on all shop routes", async () => {
+    const r1 = await getCustomers(new Request("http://localhost/api/customers"));
+    assert.equal(r1.status, 401);
+    const r2 = await postAgent(new Request("http://localhost/api/agent", { method: "POST" }));
+    assert.equal(r2.status, 401);
+    const r3 = await postDemoSeed(new Request("http://localhost/api/demo/seed", { method: "POST" }));
+    assert.equal(r3.status, 401);
+    const r4 = await postLedgerImport(
+      new Request("http://localhost/api/ledger/import", { method: "POST" })
+    );
+    assert.equal(r4.status, 401);
+  });
+
+  it("seeds demo shop, lists customers, reads & patches customer detail, and enforces cross-shop 404", async () => {
+    const seedRes = await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+    assert.equal(seedRes.status, 200);
+    const seeded = await seedRes.json();
+    assert.equal(seeded.customers.length, 6);
+
+    const listRes = await getCustomers(
+      new Request("http://localhost/api/customers", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(listRes.status, 200);
+
+    const targetId = seeded.customers[0].id;
+    const detailRes = await getCustomerById(
+      new Request(`http://localhost/api/customers/${targetId}?tone=firm`, {
+        headers: authHeaders("shop-token-a"),
+      }),
+      { params: Promise.resolve({ id: targetId }) }
+    );
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.reminder.tone, "firm");
+
+    // Shop B gets 404 on Shop A's customer
+    const crossShop = await getCustomerById(
+      new Request(`http://localhost/api/customers/${targetId}`, {
+        headers: authHeaders("shop-token-b"),
+      }),
+      { params: Promise.resolve({ id: targetId }) }
+    );
+    assert.equal(crossShop.status, 404);
+
+    // PATCH phone
+    const badPatch = await patchCustomerById(
+      new Request(`http://localhost/api/customers/${targetId}`, {
+        method: "PATCH",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({}),
+      }),
+      { params: Promise.resolve({ id: targetId }) }
+    );
+    assert.equal(badPatch.status, 400);
+
+    const okPatch = await patchCustomerById(
+      new Request(`http://localhost/api/customers/${targetId}`, {
+        method: "PATCH",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ phone: "03009998888" }),
+      }),
+      { params: Promise.resolve({ id: targetId }) }
+    );
+    assert.equal(okPatch.status, 200);
+  });
+
+  it("handles JSON text, multipart audio/image, empty 400, and ledger photo import", async () => {
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+
+    // Empty body -> 400
+    const emptyRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "   " }),
+      })
+    );
+    assert.equal(emptyRes.status, 400);
+
+    // JSON multi-action command
+    const jsonRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({
+          text: "Ali ne 300 wapas diye aur 200 ka aata le gaya",
+          language: "roman",
+        }),
+      })
+    );
+    assert.equal(jsonRes.status, 200);
+    const jsonBody = await jsonRes.json();
+    assert.equal(jsonBody.actions.length, 2);
+
+    // Multipart audio upload
+    const audioForm = new FormData();
+    audioForm.append("audio", new File([new Uint8Array([1, 2, 3, 4])], "voice.webm", { type: "audio/webm" }));
+    audioForm.append("text", "Ahmed Doodh Wala ne 500 ka doodh liya");
+    const audioRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+        body: audioForm,
+      })
+    );
+    assert.equal(audioRes.status, 200);
+
+    // Multipart image extraction
+    const imgForm = new FormData();
+    imgForm.append("image", new File([new Uint8Array([1, 2, 3])], "khata.jpg", { type: "image/jpeg" }));
+    imgForm.append("language", "urdu");
+    const imgRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+        body: imgForm,
+      })
+    );
+    assert.equal(imgRes.status, 200);
+    const imgBody = await imgRes.json();
+    assert.equal(imgBody.extractedRows.length, 2);
+
+    // Import extracted rows
+    const badImport = await postLedgerImport(
+      new Request("http://localhost/api/ledger/import", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ rows: [] }),
+      })
+    );
+    assert.equal(badImport.status, 400);
+
+    const okImport = await postLedgerImport(
+      new Request("http://localhost/api/ledger/import", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ rows: imgBody.extractedRows }),
+      })
+    );
+    assert.equal(okImport.status, 200);
+  });
+});
+
+describe("Admin API routes & suspension enforcement", () => {
+  it("blocks non-admin with 403 and unauthenticated with 401", async () => {
+    const unauth = await getAdminOverview(new Request("http://localhost/api/admin/overview"));
+    assert.equal(unauth.status, 401);
+
+    const forbidden = await getAdminOverview(
+      new Request("http://localhost/api/admin/overview", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(forbidden.status, 403);
+
+    const forbiddenShops = await getAdminShops(
+      new Request("http://localhost/api/admin/shops", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(forbiddenShops.status, 403);
+
+    const forbiddenAudit = await getAdminAudit(
+      new Request("http://localhost/api/admin/audit", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(forbiddenAudit.status, 403);
+  });
+
+  it("allows dual-factor admin to inspect overview, audit logs, and suspend a shop (blocking subsequent shop calls with 403)", async () => {
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+
+    const ovRes = await getAdminOverview(
+      new Request("http://localhost/api/admin/overview?days=7", {
+        headers: authHeaders("admin-token"),
+      })
+    );
+    assert.equal(ovRes.status, 200);
+    const ov = await ovRes.json();
+    assert.equal(ov.totalShops, 1);
+
+    const shopsRes = await getAdminShops(
+      new Request("http://localhost/api/admin/shops?search=Bismillah", {
+        headers: authHeaders("admin-token"),
+      })
+    );
+    assert.equal(shopsRes.status, 200);
+    const shops = await shopsRes.json();
+    assert.equal(shops.total, 1);
+
+    // Invalid status -> 400
+    const badSuspend = await patchAdminShop(
+      new Request("http://localhost/api/admin/shops/shop-a", {
+        method: "PATCH",
+        headers: authHeaders("admin-token", { "content-type": "application/json" }),
+        body: JSON.stringify({ status: "deleted" }),
+      }),
+      { params: Promise.resolve({ shopId: "shop-a" }) }
+    );
+    assert.equal(badSuspend.status, 400);
+
+    // Suspend shop-a
+    const suspendRes = await patchAdminShop(
+      new Request("http://localhost/api/admin/shops/shop-a", {
+        method: "PATCH",
+        headers: authHeaders("admin-token", { "content-type": "application/json" }),
+        body: JSON.stringify({ status: "suspended" }),
+      }),
+      { params: Promise.resolve({ shopId: "shop-a" }) }
+    );
+    assert.equal(suspendRes.status, 200);
+
+    // Suspended shop-a is now blocked with 403 on shop endpoints!
+    const blockedShop = await getCustomers(
+      new Request("http://localhost/api/customers", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(blockedShop.status, 403);
+
+    // Audit log records the suspension action
+    const auditRes = await getAdminAudit(
+      new Request("http://localhost/api/admin/audit?kind=admin_action", {
+        headers: authHeaders("admin-token"),
+      })
+    );
+    assert.equal(auditRes.status, 200);
+    const audit = await auditRes.json();
+    assert.equal(audit.logs[0].action, "suspend_shop");
+  });
+});
