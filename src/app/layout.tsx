@@ -30,6 +30,13 @@ export const metadata: Metadata = {
   description:
     "Voice-first AI udhaar khata assistant for Pakistani shopkeepers in Urdu, Roman Urdu, and Punjabi.",
   manifest: "/manifest.json",
+  icons: {
+    icon: [
+      { url: "/icons/favicon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "16x16 32x32 48x48" },
+    ],
+    apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",

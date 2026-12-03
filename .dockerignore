@@ -2,6 +2,7 @@ node_modules
 .next
 .git
 .agents
+brand
 .env*
 !.env.local.example
 graphify-out

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">Khata Agent app icon (Emerald)</title>
+  <rect width="512" height="512" rx="112" fill="#059669"/>
+  <g id="symbol" transform="translate(61.44 61.44) scale(1.52)">
+    <path fill="#FFFFFF" fill-rule="evenodd" d="M 28.5 128 A 99.5 99.5 0 1 1 128 227.5 H 46.5 A 18 18 0 0 1 28.5 209.5 Z  M 64 80 Q 91.5 76 119 92.5 V 178 Q 91.5 161.5 64 166 Z  M 141 92.5 Q 168.5 76 196 80 V 166 Q 168.5 161.5 141 178 Z"/>
+  </g>
+</svg>

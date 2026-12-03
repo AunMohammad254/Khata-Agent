@@ -1,0 +1,59 @@
+{
+  "brand": "Khata Agent",
+  "tagline": "Bol kar udhaar likhein · Munshi Voice Ledger",
+  "brief": "A voice-first AI udhaar (credit) ledger for Pakistani kiryana shopkeepers in Urdu, Roman Urdu, and Punjabi. It must feel warm, trustworthy, and modern — accessible for low-literacy shopkeepers on budget Android phones and crisp enough for DevFest Pakistan judges.",
+  "adjectives": [
+    "warm",
+    "trustworthy",
+    "modern",
+    "effortless",
+    "steady"
+  ],
+  "criteria": "Success: wordless comprehension across Latin and Urdu scripts, sharp at 16 px favicon and Android PWA sizes, cohesive across Darkmatter Obsidian and Warm Paper Daylight modes, and distinct from microphone, coin, and waveform clichés.",
+  "mockups": [
+    "app-icon",
+    "website",
+    "favicon-tab",
+    "social",
+    "readme",
+    "business-card"
+  ],
+  "nav": [
+    "Voice Ledger",
+    "WhatsApp",
+    "Khata Scan"
+  ],
+  "brand_color": "#059669",
+  "tile_color": "#09090B",
+  "greyscale": false,
+  "final": true,
+  "designer": "Khata Agent Identity System",
+  "round": 2,
+  "concepts": [
+    {
+      "name": "Bol Khata — Voice Bubble (B3)",
+      "symbol": "svg/khata-agent-symbol-emerald-light.svg",
+      "lockup": "svg/khata-agent-horizontal-light.svg",
+      "stacked": "svg/khata-agent-stacked-light.svg",
+      "avatar": "svg/khata-agent-symbol-emerald-dark.svg",
+      "symbol_on_tile": "svg/khata-agent-symbol-emerald-dark.svg",
+      "symbol_on_dark": "svg/khata-agent-symbol-emerald-dark.svg",
+      "lockup_on_dark": "svg/khata-agent-horizontal-dark.svg",
+      "stacked_on_tile": "svg/khata-agent-stacked-dark.svg",
+      "stacked_on_dark": "svg/khata-agent-stacked-dark.svg",
+      "idea": "A circular WhatsApp-style voice-note orb holding warm, gently curved open khata pages in pure negative space.",
+      "rationale": [
+        "Echoes both the app's glowing Voice Orb and the WhatsApp voice-note silhouette shopkeepers already trust",
+        "Completely wordless symbol — works identically paired with Khata Agent, Munshi, or منشی",
+        "Only 15 anchor points; audited 100/100 with a dedicated 16 px small-size optical cut and irradiation-thinned white reversed cut",
+        "Pairs Deep Emerald (#059669) on Warm Paper Daylight with Khata Emerald (#10B981) on Darkmatter Obsidian (#09090B)"
+      ]
+    }
+  ],
+  "recommendation": "Bol Khata (Voice Bubble B3) — confirmed final identity for Khata Agent ('Munshi').",
+  "next_steps": [
+    "Master vector SVGs and high-res PNGs saved under brand/svg/ and brand/png/",
+    "Live PWA icons, multi-size favicon.ico, and <BrandMark /> wired into Next.js app",
+    "Run a formal trademark database & reverse-image search before commercial launch"
+  ]
+}

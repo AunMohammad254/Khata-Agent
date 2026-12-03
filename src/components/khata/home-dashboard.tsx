@@ -23,6 +23,7 @@ import { PhotoImportModal } from "@/components/khata/photo-import-modal";
 import { VoiceStageOverlay } from "@/components/khata/voice-stage-overlay";
 import { useAppPreferences } from "@/components/providers/app-preferences-provider";
 import { useAuth } from "@/components/providers/auth-provider";
+import { BrandMark } from "@/components/ui/brand-mark";
 import { MorphingDynamicIsland, type IslandState } from "@/components/ui/morphing-dynamic-island";
 import { NumberTicker } from "@/components/ui/number-ticker";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
@@ -415,7 +416,8 @@ export function HomeDashboard() {
 
         {/* SHOP HEADER & CONTROLS */}
         <header className="flex items-center justify-between gap-2 pt-0.5">
-          <div className="min-w-0">
+          <div className="flex min-w-0 items-center gap-2">
+            <BrandMark size={24} className="shrink-0 text-primary" />
             <h1 className="urdu-heading truncate text-base font-bold tracking-tight text-foreground">
               {copy.appName} · {summary.shopName}
             </h1>

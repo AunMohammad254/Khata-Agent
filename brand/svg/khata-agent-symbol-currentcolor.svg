@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Khata Agent logo symbol (currentColor)</title>
+  <g id="symbol">
+    <path fill="currentColor" fill-rule="evenodd" d="M 26 128 A 102 102 0 1 1 128 230 H 44 A 18 18 0 0 1 26 212 Z  M 66 82 Q 93 78 120 94 V 176 Q 93 160 66 164 Z  M 140 94 Q 167 78 194 82 V 164 Q 167 160 140 176 Z"/>
+  </g>
+</svg>

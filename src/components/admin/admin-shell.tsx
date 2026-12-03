@@ -9,11 +9,11 @@ import {
   BarChart3,
   ExternalLink,
   ShieldAlert,
-  ShieldCheck,
   Store,
 } from "lucide-react";
 import { SignInScreen } from "@/components/khata/sign-in-screen";
 import { useAuth } from "@/components/providers/auth-provider";
+import { BrandMark } from "@/components/ui/brand-mark";
 
 interface AdminShellProps {
   children: React.ReactNode;
@@ -53,8 +53,8 @@ export function AdminShell({
       <header className="sticky top-0 z-30 border-b border-border bg-card/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3">
           <div className="flex items-center gap-2.5">
-            <span className="grid size-9 place-items-center rounded-xl bg-emerald-500/15 text-emerald-400">
-              <ShieldCheck className="size-5" />
+            <span className="grid size-9 place-items-center rounded-xl bg-emerald-500/15 text-primary">
+              <BrandMark size={22} />
             </span>
             <div>
               <div className="flex items-center gap-2">

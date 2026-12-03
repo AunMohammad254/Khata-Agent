@@ -4,6 +4,7 @@ import * as React from "react";
 import { Camera, MessageCircle, Mic, Moon, Sun } from "lucide-react";
 import { useAppPreferences } from "@/components/providers/app-preferences-provider";
 import { useAuth } from "@/components/providers/auth-provider";
+import { BrandMark } from "@/components/ui/brand-mark";
 import { VoiceOrb } from "@/components/ui/voice-orb";
 
 export function SignInScreen() {
@@ -31,7 +32,7 @@ export function SignInScreen() {
       {/* Top Controls */}
       <header className="relative z-10 flex w-full max-w-md items-center justify-between">
         <div className="flex items-center gap-2">
-          <span className="size-2.5 rounded-full bg-emerald-400 shadow-[0_0_12px_#10b981]" />
+          <BrandMark size={24} className="shrink-0 text-primary" />
           <span className="urdu-heading text-base font-bold tracking-tight">
             {copy.appName}
           </span>

@@ -33,6 +33,7 @@ mock.module("@/components/providers/auth-provider", () => ({
 }));
 
 const { AppPreferencesProvider } = await import("../providers/app-preferences-provider.tsx");
+const { BrandMark } = await import("../ui/brand-mark.tsx");
 const { VoiceOrb } = await import("../ui/voice-orb.tsx");
 const { MorphingDynamicIsland } = await import("../ui/morphing-dynamic-island.tsx");
 const { NumberTicker } = await import("../ui/number-ticker.tsx");
@@ -143,6 +144,21 @@ describe("21st.dev UI Primitives", () => {
       </AppPreferencesProvider>
     );
     assert.ok(getByText("Rs •••••"));
+  });
+
+  it("BrandMark switches optical path at <= 24px and exposes accessible role when titled", () => {
+    const { container, getByRole, rerender } = wrap(<BrandMark size={20} />);
+    const smallPath = container.querySelector("path")?.getAttribute("d") ?? "";
+    assert.ok(smallPath.includes("A 106 106"));
+    assert.equal(container.querySelector("svg")?.getAttribute("aria-hidden"), "true");
+
+    rerender(
+      <AppPreferencesProvider>
+        <BrandMark size={48} title="Khata Agent logo" />
+      </AppPreferencesProvider>
+    );
+    const img = getByRole("img", { name: "Khata Agent logo" });
+    assert.ok(img.querySelector("path")?.getAttribute("d")?.includes("A 102 102"));
   });
 });
 
