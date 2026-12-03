@@ -1,0 +1,125 @@
+"use client";
+
+import * as React from "react";
+import { COPY, type UiCopy } from "@/lib/i18n";
+import type { ScriptLanguage, ThemeMode } from "@/lib/types";
+
+interface AppPreferencesContextValue {
+  theme: ThemeMode;
+  language: ScriptLanguage;
+  copy: UiCopy;
+  toggleTheme: () => void;
+  setLanguage: (lang: ScriptLanguage) => void;
+  isSpeaking: boolean;
+  speakText: (text: string) => void;
+  stopSpeaking: () => void;
+}
+
+const AppPreferencesContext = React.createContext<AppPreferencesContextValue | null>(null);
+
+export function AppPreferencesProvider({ children }: { children: React.ReactNode }) {
+  const [theme, setTheme] = React.useState<ThemeMode>("dark");
+  const [language, setLanguageState] = React.useState<ScriptLanguage>("roman");
+  const [isSpeaking, setIsSpeaking] = React.useState(false);
+
+  React.useEffect(() => {
+    try {
+      const savedTheme = localStorage.getItem("khata-theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        setTheme(savedTheme);
+      }
+      const savedLang = localStorage.getItem("khata-lang");
+      if (savedLang === "urdu" || savedLang === "roman") {
+        setLanguageState(savedLang);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
+  React.useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem("khata-theme", theme);
+    } catch {
+      // Ignore
+    }
+  }, [theme]);
+
+  React.useEffect(() => {
+    const root = document.documentElement;
+    root.dir = language === "urdu" ? "rtl" : "ltr";
+    root.lang = language === "urdu" ? "ur" : "en";
+    try {
+      localStorage.setItem("khata-lang", language);
+    } catch {
+      // Ignore
+    }
+  }, [language]);
+
+  const stopSpeaking = React.useCallback(() => {
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  }, []);
+
+  const speakText = React.useCallback((text: string) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window) || !text.trim()) {
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      const voices = window.speechSynthesis.getVoices();
+      const urduVoice =
+        voices.find((v) => v.lang.toLowerCase() === "ur-pk") ||
+        voices.find((v) => v.lang.toLowerCase().startsWith("ur")) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith("hi"));
+      if (urduVoice) {
+        utterance.voice = urduVoice;
+        utterance.lang = urduVoice.lang;
+      } else {
+        utterance.lang = "ur-PK";
+      }
+      utterance.rate = 0.96;
+      utterance.onstart = () => setIsSpeaking(true);
+      utterance.onend = () => setIsSpeaking(false);
+      utterance.onerror = () => setIsSpeaking(false);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setIsSpeaking(false);
+    }
+  }, []);
+
+  const toggleTheme = React.useCallback(() => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  }, []);
+
+  const setLanguage = React.useCallback((lang: ScriptLanguage) => {
+    setLanguageState(lang);
+  }, []);
+
+  const value = React.useMemo<AppPreferencesContextValue>(
+    () => ({
+      theme,
+      language,
+      copy: COPY[language],
+      toggleTheme,
+      setLanguage,
+      isSpeaking,
+      speakText,
+      stopSpeaking,
+    }),
+    [theme, language, toggleTheme, setLanguage, isSpeaking, speakText, stopSpeaking]
+  );
+
+  return <AppPreferencesContext.Provider value={value}>{children}</AppPreferencesContext.Provider>;
+}
+
+export function useAppPreferences() {
+  const ctx = React.useContext(AppPreferencesContext);
+  if (!ctx) throw new Error("useAppPreferences must be used within AppPreferencesProvider");
+  return ctx;
+}

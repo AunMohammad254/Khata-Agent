@@ -1,0 +1,35 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+/build
+
+# Env & credentials (NEVER commit)
+.env*
+!.env.local.example
+*service-account*.json
+*credentials*.json
+Firbase.txt
+
+# Local AI agent skills/plugins & Graphify cache
+.agents/
+graphify-out/
+
+# Logs & OS
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts
+
+# Graphify local cache
+graphify-out/
+
+# Test & coverage artifacts
+coverage/
+playwright-report/
+test-results/

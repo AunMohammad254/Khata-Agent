@@ -1,0 +1,11 @@
+node_modules
+.next
+.git
+.agents
+.env*
+!.env.local.example
+graphify-out
+coverage
+playwright-report
+test-results
+*.log

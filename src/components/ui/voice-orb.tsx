@@ -1,0 +1,278 @@
+"use client";
+
+import * as React from "react";
+import { cn } from "@/lib/utils";
+
+export type VoiceOrbMode = "idle" | "listening" | "thinking" | "speaking";
+
+export interface VoiceOrbProps {
+  mode: VoiceOrbMode;
+  /** Optional ref providing real-time microphone RMS amplitude in 0..1 */
+  audioLevelRef?: React.MutableRefObject<number>;
+  /** "dock" = raised 74px floating capsule button; "stage" = full-stage centerpiece orb */
+  variant?: "dock" | "stage";
+  label?: string;
+  hint?: string;
+  ariaLabel?: string;
+  showWaveform?: boolean;
+  onTap?: () => void;
+  onHoldStart?: () => void;
+  onHoldEnd?: () => void;
+  disabled?: boolean;
+  className?: string;
+}
+
+const BARS = 24;
+const HOLD_THRESHOLD_MS = 280;
+
+/**
+ * Adapted from 21st.dev Voice Orb (#47299 by sarmaasis / Caliper UI):
+ * Writes audio levels directly to CSS variables inside requestAnimationFrame
+ * so 60fps ring breathing & waveform bars cause zero React re-renders.
+ */
+export function VoiceOrb({
+  mode,
+  audioLevelRef,
+  variant = "stage",
+  label,
+  hint,
+  ariaLabel,
+  showWaveform = variant === "stage",
+  onTap,
+  onHoldStart,
+  onHoldEnd,
+  disabled = false,
+  className,
+}: VoiceOrbProps) {
+  const rootRef = React.useRef<HTMLDivElement>(null);
+  const pressStartRef = React.useRef<number | null>(null);
+  const holdTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isHoldingRef = React.useRef(false);
+
+  React.useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const reduce =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    let raf = 0;
+    let level = 0;
+    const start = performance.now();
+
+    const loop = (now: number) => {
+      const t = (now - start) / 1000;
+      const liveMic = audioLevelRef ? Math.min(1, Math.max(0, audioLevelRef.current)) : 0;
+
+      let target = 0.08 + 0.06 * Math.abs(Math.sin(t * 1.4));
+      if (mode === "listening") {
+        target = liveMic > 0.03 ? 0.25 + liveMic * 0.75 : 0.35 + 0.32 * Math.abs(Math.sin(t * 3.1) * Math.sin(t * 1.2 + 1));
+      } else if (mode === "thinking") {
+        target = 0.38 + 0.18 * Math.sin(t * 4.2);
+      } else if (mode === "speaking") {
+        target = 0.42 + 0.46 * Math.abs(Math.sin(t * 5.2) * Math.sin(t * 1.9));
+      }
+
+      const desired = reduce ? (mode === "idle" ? 0.05 : 0.38) : target;
+      level += (desired - level) * 0.16;
+      el.style.setProperty("--lvl", level.toFixed(3));
+
+      if (showWaveform) {
+        const speed = mode === "speaking" ? 6.2 : mode === "listening" ? 4.4 : mode === "thinking" ? 3.5 : 1.5;
+        for (let i = 0; i < BARS; i++) {
+          const envelope = Math.sin((i / (BARS - 1)) * Math.PI);
+          const wave = Math.abs(Math.sin(t * speed + i * 0.52)) * 0.72 + 0.28;
+          const barVal =
+            mode === "idle"
+              ? 0.12 + envelope * 0.14
+              : 0.12 + level * wave * (0.45 + envelope * 0.55);
+          el.style.setProperty(`--b${i}`, barVal.toFixed(3));
+        }
+      }
+
+      raf = requestAnimationFrame(loop);
+    };
+
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [mode, audioLevelRef, showWaveform]);
+
+  const clearHoldTimer = () => {
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    pressStartRef.current = Date.now();
+    isHoldingRef.current = false;
+
+    if (onHoldStart) {
+      holdTimerRef.current = setTimeout(() => {
+        isHoldingRef.current = true;
+        onHoldStart();
+      }, HOLD_THRESHOLD_MS);
+    }
+  };
+
+  const handlePointerUp = () => {
+    if (disabled || pressStartRef.current === null) return;
+    clearHoldTimer();
+    const held = isHoldingRef.current;
+    pressStartRef.current = null;
+    isHoldingRef.current = false;
+
+    if (held) {
+      onHoldEnd?.();
+    } else {
+      onTap?.();
+    }
+  };
+
+  const handlePointerCancel = () => {
+    clearHoldTimer();
+    if (isHoldingRef.current) {
+      onHoldEnd?.();
+    }
+    pressStartRef.current = null;
+    isHoldingRef.current = false;
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onTap?.();
+    }
+  };
+
+  const isDock = variant === "dock";
+  const coreGradient =
+    mode === "thinking"
+      ? "from-amber-200 via-emerald-400 to-sky-500 shadow-sky-500/35"
+      : mode === "listening"
+        ? "from-teal-200 via-emerald-400 to-cyan-500 shadow-emerald-500/50"
+        : "from-emerald-200 via-emerald-500 to-teal-600 shadow-emerald-500/40";
+
+  return (
+    <div
+      ref={rootRef}
+      className={cn(
+        "flex flex-col items-center text-center text-foreground [--lvl:0.1]",
+        className
+      )}
+    >
+      <button
+        type="button"
+        disabled={disabled}
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onKeyDown={handleKeyDown}
+        aria-label={ariaLabel || label || "Voice assistant microphone"}
+        className={cn(
+          "group relative grid place-items-center rounded-full touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 focus-visible:ring-offset-4 focus-visible:ring-offset-background disabled:opacity-60",
+          isDock ? "size-[76px]" : "size-52 sm:size-56"
+        )}
+      >
+        {/* Ambient luminous halo */}
+        <span
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-0 rounded-full bg-gradient-to-br blur-2xl transition-opacity duration-300",
+            coreGradient,
+            mode === "idle" ? "opacity-35" : "opacity-60"
+          )}
+          style={{ transform: "scale(calc(0.85 + var(--lvl) * 0.45))" }}
+        />
+
+        {/* Outer breathing acoustic ring */}
+        <span
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute rounded-full border border-emerald-400/30",
+            isDock ? "-inset-1.5" : "inset-3"
+          )}
+          style={{
+            transform: "scale(calc(1 + var(--lvl) * 0.14))",
+            opacity: "calc(0.32 + var(--lvl) * 0.68)",
+          }}
+        />
+
+        {/* Inner acoustic ring */}
+        <span
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute rounded-full border border-teal-300/35",
+            isDock ? "inset-0" : "inset-8"
+          )}
+          style={{ transform: "scale(calc(1 + var(--lvl) * 0.22))" }}
+        />
+
+        {/* Core liquid glass sphere */}
+        <span
+          aria-hidden="true"
+          className={cn(
+            "relative grid place-items-center rounded-full bg-gradient-to-br shadow-xl ring-1 ring-white/35 transition-[filter] duration-300 group-hover:brightness-110 group-active:scale-95",
+            coreGradient,
+            isDock ? "size-[68px]" : "size-32 sm:size-36"
+          )}
+          style={{
+            transform: "scale(calc(1 + var(--lvl) * 0.14))",
+          }}
+        >
+          {/* Specular glass top-left highlight */}
+          <span className="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(circle_at_30%_24%,rgba(255,255,255,0.68),transparent_48%)]" />
+
+          {/* Embedded live waveform glyph inside core */}
+          <span className="relative z-10 flex items-center gap-[3px]" aria-hidden="true">
+            {(isDock ? [0.45, 0.85, 1, 0.72, 0.45] : [0.35, 0.65, 0.95, 0.58, 1, 0.78, 0.48, 0.82, 0.4]).map(
+              (base, i) => (
+                <span
+                  key={i}
+                  className={cn(
+                    "rounded-full bg-emerald-950/90 transition-transform duration-150",
+                    isDock ? "w-[2.5px]" : "w-[3px]"
+                  )}
+                  style={{
+                    height: isDock ? 22 : 34,
+                    transform: `scaleY(calc(${(base * 0.45).toFixed(2)} + var(--lvl) * ${(base * 0.65).toFixed(2)}))`,
+                  }}
+                />
+              )
+            )}
+          </span>
+        </span>
+      </button>
+
+      {showWaveform && (
+        <div className="mt-5 flex h-9 items-center gap-[3px]" aria-hidden="true">
+          {Array.from({ length: BARS }, (_, i) => (
+            <span
+              key={i}
+              className={cn(
+                "w-[3px] origin-center rounded-full transition-colors duration-300",
+                mode === "idle"
+                  ? "bg-muted-foreground/30"
+                  : mode === "thinking"
+                    ? "bg-sky-400/80"
+                    : "bg-emerald-400"
+              )}
+              style={{ height: 34, transform: `scaleY(var(--b${i}, 0.12))` }}
+            />
+          ))}
+        </div>
+      )}
+
+      {label && (
+        <p role="status" className="mt-3 text-sm font-semibold tracking-tight text-foreground">
+          {label}
+        </p>
+      )}
+      {hint && <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p>}
+    </div>
+  );
+}

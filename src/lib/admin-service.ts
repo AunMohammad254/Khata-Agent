@@ -1,0 +1,424 @@
+import { FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
+import { getAdminDb } from "./firebase-admin";
+import type {
+  AdminAuditLog,
+  AdminAuditResponse,
+  AdminDailyMetric,
+  AdminOverviewResponse,
+  AdminShopSummary,
+  AdminShopsResponse,
+  ExecutedAction,
+  ShopStatus,
+  TransactionSource,
+} from "./types";
+
+function getDb(db?: Firestore): Firestore {
+  return db ?? getAdminDb();
+}
+
+export function todayDateKey(date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function getRetentionDays(): number {
+  const raw = Number(process.env.AUDIT_RETENTION_DAYS || 90);
+  return Number.isFinite(raw) && raw >= 1 ? Math.round(raw) : 90;
+}
+
+function toIso(value: unknown): string {
+  if (!value) return new Date().toISOString();
+  if (typeof value === "string") return value;
+  if (typeof value === "object" && value !== null && "toDate" in value) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
+export interface AgentTelemetryInput {
+  shopId: string;
+  kind: "agent_call" | "photo_import";
+  source: TransactionSource;
+  latencyMs: number;
+  status: "ok" | "error";
+  actions?: ExecutedAction[];
+  importedCount?: number;
+  importedCreditPKR?: number;
+  importedPaymentPKR?: number;
+  errorCode?: string;
+}
+
+/**
+ * Non-fatal operational telemetry writer: updates atomic daily rollup counters
+ * and appends a PII-free audit log entry with Firestore TTL expiration.
+ */
+export async function recordAgentTelemetry(
+  input: AgentTelemetryInput,
+  dbOverride?: Firestore
+): Promise<void> {
+  try {
+    const db = getDb(dbOverride);
+    const now = new Date();
+    const dateKey = todayDateKey(now);
+    const expireAt = Timestamp.fromDate(
+      new Date(now.getTime() + getRetentionDays() * 24 * 60 * 60 * 1000)
+    );
+
+    const actions = input.actions ?? [];
+    let creditsCount = 0;
+    let creditsPKR = input.importedCreditPKR ?? 0;
+    let paymentsCount = 0;
+    let paymentsPKR = input.importedPaymentPKR ?? 0;
+    let undoCount = 0;
+    let remindersCount = 0;
+
+    for (const a of actions) {
+      if (a.tool === "add_credit") {
+        creditsCount++;
+        creditsPKR += a.amount ?? 0;
+      } else if (a.tool === "record_payment") {
+        paymentsCount++;
+        paymentsPKR += a.amount ?? 0;
+      } else if (a.tool === "undo_last") {
+        undoCount++;
+      } else if (a.tool === "draft_reminder") {
+        remindersCount++;
+      }
+    }
+
+    const dailyRef = db.collection("admin_metrics").doc("daily").collection("days").doc(dateKey);
+    const auditRef = db.collection("admin_audit_logs").doc();
+    const shopRef = db.collection("shops").doc(input.shopId);
+
+    const batch = db.batch();
+    batch.set(
+      dailyRef,
+      {
+        date: dateKey,
+        agentRequestsTotal: FieldValue.increment(1),
+        agentRequestsFailed: FieldValue.increment(input.status === "error" ? 1 : 0),
+        voiceRequests: FieldValue.increment(input.source === "voice" ? 1 : 0),
+        textRequests: FieldValue.increment(input.source === "text" ? 1 : 0),
+        photoImports: FieldValue.increment(input.kind === "photo_import" ? 1 : 0),
+        creditsRecordedCount: FieldValue.increment(creditsCount),
+        creditsRecordedPKR: FieldValue.increment(creditsPKR),
+        paymentsRecordedCount: FieldValue.increment(paymentsCount),
+        paymentsRecordedPKR: FieldValue.increment(paymentsPKR),
+        undoCount: FieldValue.increment(undoCount),
+        remindersDraftedCount: FieldValue.increment(remindersCount),
+        totalLatencyMs: FieldValue.increment(Math.max(0, Math.round(input.latencyMs))),
+      },
+      { merge: true }
+    );
+
+    batch.set(auditRef, {
+      kind: input.kind,
+      shopId: input.shopId,
+      actorUid: input.shopId,
+      source: input.source,
+      toolsCalled: actions.map((a) => a.tool),
+      latencyMs: Math.max(0, Math.round(input.latencyMs)),
+      status: input.status,
+      ...(input.errorCode ? { errorCode: input.errorCode.slice(0, 80) } : {}),
+      createdAt: now.toISOString(),
+      expireAt,
+    });
+
+    const txDelta = creditsCount + paymentsCount + (input.importedCount ?? 0);
+    batch.set(
+      shopRef,
+      {
+        lastActiveAt: now.toISOString(),
+        ...(txDelta > 0 ? { txCount: FieldValue.increment(txDelta) } : {}),
+      },
+      { merge: true }
+    );
+
+    await batch.commit();
+  } catch (err) {
+    console.warn("[admin-telemetry] Non-fatal write failure:", err);
+  }
+}
+
+export async function recordAdminAction(
+  params: {
+    actorUid: string;
+    targetShopId: string;
+    action: string;
+    status?: "ok" | "error";
+    errorCode?: string;
+  },
+  dbOverride?: Firestore
+): Promise<void> {
+  const db = getDb(dbOverride);
+  const now = new Date();
+  const expireAt = Timestamp.fromDate(
+    new Date(now.getTime() + getRetentionDays() * 24 * 60 * 60 * 1000)
+  );
+  await db.collection("admin_audit_logs").doc().set({
+    kind: "admin_action",
+    shopId: params.targetShopId,
+    actorUid: params.actorUid,
+    action: params.action,
+    status: params.status ?? "ok",
+    ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+    createdAt: now.toISOString(),
+    expireAt,
+  });
+}
+
+export async function getAdminOverview(
+  days = 14,
+  dbOverride?: Firestore
+): Promise<AdminOverviewResponse> {
+  const db = getDb(dbOverride);
+  const clampedDays = Math.min(30, Math.max(1, Math.round(days)));
+
+  const dateKeys: string[] = [];
+  const now = new Date();
+  for (let i = clampedDays - 1; i >= 0; i--) {
+    const d = new Date(now);
+    d.setDate(now.getDate() - i);
+    dateKeys.push(todayDateKey(d));
+  }
+
+  const [daysSnap, shopsSnap] = await Promise.all([
+    db
+      .collection("admin_metrics")
+      .doc("daily")
+      .collection("days")
+      .where("date", ">=", dateKeys[0])
+      .get(),
+    db.collection("shops").get(),
+  ]);
+
+  const byDate = new Map<string, AdminDailyMetric>();
+  for (const doc of daysSnap.docs) {
+    const d = doc.data();
+    const key = String(d.date || doc.id);
+    byDate.set(key, {
+      date: key,
+      agentRequestsTotal: Number(d.agentRequestsTotal || 0),
+      agentRequestsFailed: Number(d.agentRequestsFailed || 0),
+      voiceRequests: Number(d.voiceRequests || 0),
+      textRequests: Number(d.textRequests || 0),
+      photoImports: Number(d.photoImports || 0),
+      creditsRecordedCount: Number(d.creditsRecordedCount || 0),
+      creditsRecordedPKR: Number(d.creditsRecordedPKR || 0),
+      paymentsRecordedCount: Number(d.paymentsRecordedCount || 0),
+      paymentsRecordedPKR: Number(d.paymentsRecordedPKR || 0),
+      undoCount: Number(d.undoCount || 0),
+      remindersDraftedCount: Number(d.remindersDraftedCount || 0),
+      totalLatencyMs: Number(d.totalLatencyMs || 0),
+    });
+  }
+
+  const daily: AdminDailyMetric[] = dateKeys.map(
+    (date) =>
+      byDate.get(date) ?? {
+        date,
+        agentRequestsTotal: 0,
+        agentRequestsFailed: 0,
+        voiceRequests: 0,
+        textRequests: 0,
+        photoImports: 0,
+        creditsRecordedCount: 0,
+        creditsRecordedPKR: 0,
+        paymentsRecordedCount: 0,
+        paymentsRecordedPKR: 0,
+        undoCount: 0,
+        remindersDraftedCount: 0,
+        totalLatencyMs: 0,
+      }
+  );
+
+  const totalsAcc = daily.reduce(
+    (acc, m) => ({
+      agentRequestsTotal: acc.agentRequestsTotal + m.agentRequestsTotal,
+      agentRequestsFailed: acc.agentRequestsFailed + m.agentRequestsFailed,
+      voiceRequests: acc.voiceRequests + m.voiceRequests,
+      textRequests: acc.textRequests + m.textRequests,
+      photoImports: acc.photoImports + m.photoImports,
+      creditsRecordedPKR: acc.creditsRecordedPKR + m.creditsRecordedPKR,
+      paymentsRecordedPKR: acc.paymentsRecordedPKR + m.paymentsRecordedPKR,
+      undoCount: acc.undoCount + m.undoCount,
+      remindersDraftedCount: acc.remindersDraftedCount + m.remindersDraftedCount,
+      totalLatencyMs: acc.totalLatencyMs + m.totalLatencyMs,
+    }),
+    {
+      agentRequestsTotal: 0,
+      agentRequestsFailed: 0,
+      voiceRequests: 0,
+      textRequests: 0,
+      photoImports: 0,
+      creditsRecordedPKR: 0,
+      paymentsRecordedPKR: 0,
+      undoCount: 0,
+      remindersDraftedCount: 0,
+      totalLatencyMs: 0,
+    }
+  );
+
+  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  let activeShopsLast7d = 0;
+  let suspendedShops = 0;
+  for (const doc of shopsSnap.docs) {
+    const d = doc.data();
+    if (d.status === "suspended") suspendedShops++;
+    const lastActive = toIso(d.lastActiveAt || d.createdAt);
+    if (lastActive >= sevenDaysAgo) activeShopsLast7d++;
+  }
+
+  const successRatePct =
+    totalsAcc.agentRequestsTotal > 0
+      ? Math.round(
+          ((totalsAcc.agentRequestsTotal - totalsAcc.agentRequestsFailed) /
+            totalsAcc.agentRequestsTotal) *
+            1000
+        ) / 10
+      : 100;
+
+  const avgLatencyMs =
+    totalsAcc.agentRequestsTotal > 0
+      ? Math.round(totalsAcc.totalLatencyMs / totalsAcc.agentRequestsTotal)
+      : 0;
+
+  return {
+    totalShops: shopsSnap.size,
+    activeShopsLast7d,
+    suspendedShops,
+    totals: {
+      agentRequestsTotal: totalsAcc.agentRequestsTotal,
+      agentRequestsFailed: totalsAcc.agentRequestsFailed,
+      successRatePct,
+      avgLatencyMs,
+      voiceRequests: totalsAcc.voiceRequests,
+      textRequests: totalsAcc.textRequests,
+      photoImports: totalsAcc.photoImports,
+      creditsRecordedPKR: totalsAcc.creditsRecordedPKR,
+      paymentsRecordedPKR: totalsAcc.paymentsRecordedPKR,
+      undoCount: totalsAcc.undoCount,
+      remindersDraftedCount: totalsAcc.remindersDraftedCount,
+    },
+    daily,
+    projectId:
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
+      "khata-agent-516521",
+  };
+}
+
+export async function listAdminShops(
+  opts: { search?: string; limit?: number } = {},
+  dbOverride?: Firestore
+): Promise<AdminShopsResponse> {
+  const db = getDb(dbOverride);
+  const limit = Math.min(100, Math.max(1, opts.limit ?? 50));
+  const snap = await db.collection("shops").limit(limit).get();
+
+  let shops: AdminShopSummary[] = snap.docs.map((doc) => {
+    const d = doc.data();
+    return {
+      shopId: doc.id,
+      name: String(d.name || "Bismillah Kiryana"),
+      ownerName: String(d.ownerName || "Dukaandar"),
+      language: d.language === "urdu" ? "urdu" : "roman",
+      status: d.status === "suspended" ? "suspended" : "active",
+      customerCount: Number(d.customerCount || 0),
+      txCount: Number(d.txCount || 0),
+      lastActiveAt: toIso(d.lastActiveAt || d.createdAt),
+      createdAt: toIso(d.createdAt),
+    };
+  });
+
+  if (opts.search?.trim()) {
+    const q = opts.search.trim().toLowerCase();
+    shops = shops.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.ownerName.toLowerCase().includes(q) ||
+        s.shopId.toLowerCase().includes(q)
+    );
+  }
+
+  shops.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt));
+  return { shops, total: shops.length };
+}
+
+export async function updateShopStatus(
+  params: { shopId: string; status: ShopStatus; actorUid: string },
+  dbOverride?: Firestore
+): Promise<AdminShopSummary> {
+  const db = getDb(dbOverride);
+  const ref = db.collection("shops").doc(params.shopId);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    throw new Error("Shop not found.");
+  }
+
+  await ref.update({
+    status: params.status,
+    updatedAt: new Date().toISOString(),
+  });
+
+  await recordAdminAction(
+    {
+      actorUid: params.actorUid,
+      targetShopId: params.shopId,
+      action: params.status === "suspended" ? "suspend_shop" : "activate_shop",
+    },
+    db
+  );
+
+  const d = snap.data()!;
+  return {
+    shopId: snap.id,
+    name: String(d.name || "Bismillah Kiryana"),
+    ownerName: String(d.ownerName || "Dukaandar"),
+    language: d.language === "urdu" ? "urdu" : "roman",
+    status: params.status,
+    customerCount: Number(d.customerCount || 0),
+    txCount: Number(d.txCount || 0),
+    lastActiveAt: toIso(d.lastActiveAt || d.createdAt),
+    createdAt: toIso(d.createdAt),
+  };
+}
+
+export async function listAdminAuditLogs(
+  opts: { limit?: number; status?: "ok" | "error"; kind?: AdminAuditLog["kind"] } = {},
+  dbOverride?: Firestore
+): Promise<AdminAuditResponse> {
+  const db = getDb(dbOverride);
+  const limit = Math.min(200, Math.max(1, opts.limit ?? 50));
+
+  const snap = await db
+    .collection("admin_audit_logs")
+    .orderBy("createdAt", "desc")
+    .limit(limit)
+    .get();
+
+  let logs: AdminAuditLog[] = snap.docs.map((doc) => {
+    const d = doc.data();
+    return {
+      id: doc.id,
+      kind:
+        d.kind === "photo_import" || d.kind === "admin_action" ? d.kind : "agent_call",
+      shopId: String(d.shopId || ""),
+      actorUid: String(d.actorUid || ""),
+      source:
+        d.source === "voice" || d.source === "photo" || d.source === "text"
+          ? d.source
+          : undefined,
+      toolsCalled: Array.isArray(d.toolsCalled) ? d.toolsCalled.map(String) : undefined,
+      latencyMs: typeof d.latencyMs === "number" ? d.latencyMs : undefined,
+      status: d.status === "error" ? "error" : "ok",
+      errorCode: typeof d.errorCode === "string" ? d.errorCode : undefined,
+      action: typeof d.action === "string" ? d.action : undefined,
+      createdAt: toIso(d.createdAt),
+    };
+  });
+
+  if (opts.status) logs = logs.filter((l) => l.status === opts.status);
+  if (opts.kind) logs = logs.filter((l) => l.kind === opts.kind);
+
+  return { logs };
+}
