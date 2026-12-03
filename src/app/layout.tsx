@@ -1,26 +1,29 @@
 import type { Metadata, Viewport } from "next";
-import { Noto_Naskh_Arabic, Noto_Nastaliq_Urdu, Plus_Jakarta_Sans } from "next/font/google";
+import localFont from "next/font/local";
 import { AppPreferencesProvider } from "@/components/providers/app-preferences-provider";
 import { AuthProvider } from "@/components/providers/auth-provider";
 import "./globals.css";
 
-const jakarta = Plus_Jakarta_Sans({
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
+const jakarta = localFont({
+  src: "./fonts/plus-jakarta-sans.woff2",
+  weight: "400 800",
+  style: "normal",
   variable: "--font-jakarta",
   display: "swap",
 });
 
-const naskh = Noto_Naskh_Arabic({
-  subsets: ["arabic"],
-  weight: ["400", "500", "600", "700"],
+const naskh = localFont({
+  src: "./fonts/noto-naskh-arabic.woff2",
+  weight: "400 700",
+  style: "normal",
   variable: "--font-naskh",
   display: "swap",
 });
 
-const nastaliq = Noto_Nastaliq_Urdu({
-  subsets: ["arabic"],
-  weight: ["400", "600", "700"],
+const nastaliq = localFont({
+  src: "./fonts/noto-nastaliq-urdu.woff2",
+  weight: "400 700",
+  style: "normal",
   variable: "--font-nastaliq",
   display: "swap",
 });
