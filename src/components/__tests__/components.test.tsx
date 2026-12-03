@@ -485,6 +485,51 @@ describe("Khata Feature Screens & Accessibility", () => {
     await waitFor(() => assert.ok(getByText("Ali bhai ke 300 wapas likh diye.")));
   });
 
+  it("HomeDashboard displays localized 429 rate-limit message and prevents duplicate bursts during cooldown", async () => {
+    let agentCalls = 0;
+    mockFetchImpl = async (url: string) => {
+      if (url === "/api/customers") {
+        return new Response(
+          JSON.stringify({
+            shopName: "Bismillah Kiryana",
+            totalBaqi: 0,
+            todayVasooli: 0,
+            todayCredit: 0,
+            owedCount: 0,
+            customers: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/agent") {
+        agentCalls++;
+        return new Response(
+          JSON.stringify({
+            error: "Bohat zyada requests aa gayi hain. Baraye meherbani 20 second baad dobara koshish karein.",
+            code: "RATE_LIMITED",
+            retryAfterSec: 20,
+          }),
+          { status: 429, headers: { "Retry-After": "20" } }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const { getByText, getByLabelText } = wrap(<HomeDashboard />);
+    await waitFor(() => assert.ok(getByText("Khata abhi khali hai")));
+
+    fireEvent.click(getByLabelText("Type command"));
+    fireEvent.click(getByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
+    await waitFor(() => assert.ok(getByText(/Bohat zyada requests/i)));
+    assert.equal(agentCalls, 1);
+
+    // Sending again immediately hits client cooldown instead of another network call
+    fireEvent.click(getByLabelText("Type command"));
+    fireEvent.click(getByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
+    await waitFor(() => assert.ok(getByText(/Thori dair ruk kar/i)));
+    assert.equal(agentCalls, 1);
+  });
+
   it("CustomerDetailView supports inline phone save when phone is missing and 404 fallback", async () => {
     mockFetchImpl = async (_url: string, init?: RequestInit) => {
       if (init?.method === "PATCH") {

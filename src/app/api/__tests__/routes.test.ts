@@ -16,11 +16,15 @@ const { GET: getAdminAudit } = await import("../admin/audit/route.ts");
 
 const prevMock = process.env.MUNSHI_MOCK_AI;
 const prevAllowEmails = process.env.ADMIN_ALLOWLIST_EMAILS;
+const prevPerMin = process.env.AI_RATE_LIMIT_PER_MINUTE;
+const prevPerDay = process.env.AI_RATE_LIMIT_PER_DAY;
 
 beforeEach(() => {
   resetFirebaseMocks();
   process.env.MUNSHI_MOCK_AI = "true";
   process.env.ADMIN_ALLOWLIST_EMAILS = "aunmohammad254@gmail.com";
+  delete process.env.AI_RATE_LIMIT_PER_MINUTE;
+  delete process.env.AI_RATE_LIMIT_PER_DAY;
 });
 
 afterEach(() => {
@@ -28,6 +32,10 @@ afterEach(() => {
   else process.env.MUNSHI_MOCK_AI = prevMock;
   if (prevAllowEmails === undefined) delete process.env.ADMIN_ALLOWLIST_EMAILS;
   else process.env.ADMIN_ALLOWLIST_EMAILS = prevAllowEmails;
+  if (prevPerMin === undefined) delete process.env.AI_RATE_LIMIT_PER_MINUTE;
+  else process.env.AI_RATE_LIMIT_PER_MINUTE = prevPerMin;
+  if (prevPerDay === undefined) delete process.env.AI_RATE_LIMIT_PER_DAY;
+  else process.env.AI_RATE_LIMIT_PER_DAY = prevPerDay;
 });
 
 function authHeaders(token = "shop-token-a", extra?: Record<string, string>) {
@@ -185,6 +193,92 @@ describe("Shop & Agent API routes", () => {
       })
     );
     assert.equal(okImport.status, 200);
+  });
+
+  it("enforces per-shop AI rate limits with 429, Retry-After headers, text length cap, and audit telemetry", async () => {
+    process.env.AI_RATE_LIMIT_PER_MINUTE = "2";
+    process.env.AI_RATE_LIMIT_PER_DAY = "10";
+
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+
+    // Oversized text -> 400 and should NOT consume rate-limit quota
+    const tooLong = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "a".repeat(1001) }),
+      })
+    );
+    assert.equal(tooLong.status, 400);
+
+    // First 2 requests succeed with X-RateLimit-* headers
+    const r1 = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "Ahmed ne 500 ka doodh liya", language: "roman" }),
+      })
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("X-RateLimit-Limit"), "2");
+    assert.equal(r1.headers.get("X-RateLimit-Remaining"), "1");
+
+    const r2 = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "Ahmed ne 500 ka doodh liya", language: "urdu" }),
+      })
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("X-RateLimit-Remaining"), "0");
+
+    // 3rd request is rejected with 429 + Retry-After + localized Urdu error
+    const r3 = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "Ahmed ne 500 ka doodh liya", language: "urdu" }),
+      })
+    );
+    assert.equal(r3.status, 429);
+    assert.ok(Number(r3.headers.get("Retry-After")) >= 1);
+    assert.equal(r3.headers.get("X-RateLimit-Remaining"), "0");
+    const body3 = await r3.json();
+    assert.equal(body3.code, "RATE_LIMITED");
+    assert.ok(body3.error.includes("سیکنڈ"));
+
+    // Shop B is isolated and still allowed
+    const shopB = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-b", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "Ahmed ne 500 ka doodh liya", language: "roman" }),
+      })
+    );
+    assert.equal(shopB.status, 200);
+
+    // Admin overview & audit logs reflect RATE_LIMITED event
+    const ovRes = await getAdminOverview(
+      new Request("http://localhost/api/admin/overview?days=7", {
+        headers: authHeaders("admin-token"),
+      })
+    );
+    const ov = await ovRes.json();
+    assert.equal(ov.totals.rateLimitedRequests, 1);
+
+    const auditRes = await getAdminAudit(
+      new Request("http://localhost/api/admin/audit?status=error", {
+        headers: authHeaders("admin-token"),
+      })
+    );
+    const audit = await auditRes.json();
+    assert.equal(audit.logs[0].errorCode, "RATE_LIMITED");
   });
 });
 

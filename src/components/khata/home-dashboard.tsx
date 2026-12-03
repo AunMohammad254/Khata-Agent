@@ -61,6 +61,7 @@ export function HomeDashboard() {
 
   // Voice + Agent state
   const sessionIdRef = React.useRef<string>(`sess-${Date.now()}`);
+  const cooldownUntilRef = React.useRef<number>(0);
   const [orbMode, setOrbMode] = React.useState<VoiceOrbMode>("idle");
   const [recordingSeconds, setRecordingSeconds] = React.useState(0);
   const [lastResponse, setLastResponse] = React.useState<AgentResponse | null>(null);
@@ -128,6 +129,14 @@ export function HomeDashboard() {
 
   const dispatchAgentPayload = React.useCallback(
     async (payload: { text?: string; audioBlob?: Blob; mimeType?: string }) => {
+      const remainingSec = Math.ceil((cooldownUntilRef.current - Date.now()) / 1000);
+      if (remainingSec > 0) {
+        setAgentError(copy.rateLimited(remainingSec));
+        setVoiceStageOpen(true);
+        setOrbMode("idle");
+        return;
+      }
+
       setAgentError(null);
       setOrbMode("thinking");
       setVoiceStageOpen(true);
@@ -146,7 +155,21 @@ export function HomeDashboard() {
           method: "POST",
           body: form,
         });
-        const data = (await res.json()) as AgentResponse & { error?: string };
+        const data = (await res.json()) as AgentResponse & {
+          error?: string;
+          retryAfterSec?: number;
+        };
+        if (res.status === 429) {
+          const retryHeader = Number(res.headers.get("Retry-After"));
+          const retrySec =
+            Number.isFinite(retryHeader) && retryHeader > 0
+              ? retryHeader
+              : typeof data.retryAfterSec === "number" && data.retryAfterSec > 0
+                ? data.retryAfterSec
+                : 30;
+          cooldownUntilRef.current = Date.now() + Math.min(retrySec, 60) * 1000;
+          throw new Error(data.error || copy.rateLimited(Math.ceil(retrySec)));
+        }
         if (!res.ok) {
           throw new Error(data.error || "Munshi couldn't process that command.");
         }
@@ -164,7 +187,7 @@ export function HomeDashboard() {
         setOrbMode("idle");
       }
     },
-    [authedFetch, language, loadCustomers, speakText]
+    [authedFetch, copy, language, loadCustomers, speakText]
   );
 
   const startVoiceRecording = React.useCallback(async () => {

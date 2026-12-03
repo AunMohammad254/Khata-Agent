@@ -24,16 +24,24 @@ function createScriptedAi(
   turns: Array<{
     text?: string;
     functionCalls?: Array<{ name: string; args?: Record<string, unknown> }>;
-  }>
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+    };
+  }>,
+  capturedConfigs?: Array<Record<string, unknown>>
 ): GoogleGenAI {
   let idx = 0;
   return {
     models: {
-      generateContent: async () => {
+      generateContent: async (req: { config?: Record<string, unknown> }) => {
+        if (capturedConfigs && req?.config) capturedConfigs.push(req.config);
         const current = turns[Math.min(idx++, turns.length - 1)];
         return {
           text: current.text ?? "",
           functionCalls: current.functionCalls,
+          usageMetadata: current.usageMetadata,
           candidates: [
             {
               content: {
@@ -207,5 +215,64 @@ describe("runMunshiAgent (deterministic mocked Vertex AI)", () => {
       language: "roman",
     });
     assert.equal(vision.rows.length, 2);
+  });
+
+  it("enforces maxOutputTokens and accumulates token usage across multi-step tool calls", async () => {
+    await seedDemoDukaan("shop-a", "Aun");
+    const configs: Array<Record<string, unknown>> = [];
+    const ai = createScriptedAi(
+      [
+        {
+          functionCalls: [{ name: "find_customer", args: { name: "Ahmed" } }],
+          usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 30, totalTokenCount: 150 },
+        },
+        {
+          text: "Do Ahmed hain.",
+          usageMetadata: { promptTokenCount: 180, candidatesTokenCount: 20, totalTokenCount: 200 },
+        },
+      ],
+      configs
+    );
+
+    const res = await runMunshiAgent({
+      shopId: "shop-a",
+      sessionId: "s-usage",
+      language: "roman",
+      text: "Ahmed ka hisaab",
+      aiClient: ai,
+    });
+
+    assert.equal(configs.length, 2);
+    assert.equal(configs[0].maxOutputTokens, 1024);
+    assert.deepEqual(res.usage, {
+      promptTokens: 300,
+      outputTokens: 50,
+      totalTokens: 350,
+      modelCalls: 2,
+    });
+
+    const visionConfigs: Array<Record<string, unknown>> = [];
+    const visionAi = createScriptedAi(
+      [
+        {
+          text: JSON.stringify({ rows: [{ customerName: "Ali", type: "credit", amount: 100 }] }),
+          usageMetadata: { promptTokenCount: 400, candidatesTokenCount: 60, totalTokenCount: 460 },
+        },
+      ],
+      visionConfigs
+    );
+    const extracted = await extractLedgerFromImage({
+      base64: "abc",
+      mimeType: "image/jpeg",
+      language: "roman",
+      aiClient: visionAi,
+    });
+    assert.equal(visionConfigs[0].maxOutputTokens, 2048);
+    assert.deepEqual(extracted.usage, {
+      promptTokens: 400,
+      outputTokens: 60,
+      totalTokens: 460,
+      modelCalls: 1,
+    });
   });
 });

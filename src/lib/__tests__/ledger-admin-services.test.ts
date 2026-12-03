@@ -170,6 +170,7 @@ describe("admin-service telemetry, rollups, shop suspension & audit logs", () =>
           { tool: "undo_last", summary: "Undo", amount: 200 },
           { tool: "draft_reminder", summary: "WA" },
         ],
+        usage: { promptTokens: 200, outputTokens: 50, totalTokens: 250, modelCalls: 2 },
       },
       fakeDb.asFirestore()
     );
@@ -197,6 +198,8 @@ describe("admin-service telemetry, rollups, shop suspension & audit logs", () =>
     assert.equal(overview.totals.paymentsRecordedPKR, 300);
     assert.equal(overview.totals.undoCount, 1);
     assert.equal(overview.totals.remindersDraftedCount, 1);
+    assert.equal(overview.totals.totalTokens, 250);
+    assert.equal(overview.totals.rateLimitedRequests, 0);
     assert.equal(overview.daily.length, 7);
 
     const allShops = await listAdminShops({}, fakeDb.asFirestore());

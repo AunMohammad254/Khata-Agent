@@ -75,6 +75,13 @@ export interface ExtractedLedgerRow {
   note?: string;
 }
 
+export interface AiTokenUsage {
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  modelCalls: number;
+}
+
 export interface AgentResponse {
   sessionId: string;
   transcript?: string;
@@ -95,6 +102,7 @@ export interface AgentResponse {
   };
   extractedRows?: ExtractedLedgerRow[];
   updatedCustomers?: Customer[];
+  usage?: AiTokenUsage;
 }
 
 export interface CustomerListResponse {
@@ -117,6 +125,7 @@ export interface AdminDailyMetric {
   date: string;
   agentRequestsTotal: number;
   agentRequestsFailed: number;
+  rateLimitedRequests: number;
   voiceRequests: number;
   textRequests: number;
   photoImports: number;
@@ -127,6 +136,7 @@ export interface AdminDailyMetric {
   undoCount: number;
   remindersDraftedCount: number;
   totalLatencyMs: number;
+  totalTokens: number;
 }
 
 export interface AdminOverviewResponse {
@@ -136,8 +146,10 @@ export interface AdminOverviewResponse {
   totals: {
     agentRequestsTotal: number;
     agentRequestsFailed: number;
+    rateLimitedRequests: number;
     successRatePct: number;
     avgLatencyMs: number;
+    totalTokens: number;
     voiceRequests: number;
     textRequests: number;
     photoImports: number;
@@ -175,6 +187,8 @@ export interface AdminAuditLog {
   source?: TransactionSource;
   toolsCalled?: string[];
   latencyMs?: number;
+  totalTokens?: number;
+  modelCalls?: number;
   status: "ok" | "error";
   errorCode?: string;
   action?: string;

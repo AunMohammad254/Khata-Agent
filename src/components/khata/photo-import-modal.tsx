@@ -61,7 +61,20 @@ export function PhotoImportModal({ open, onClose, onImported }: PhotoImportModal
         method: "POST",
         body: form,
       });
-      const data = (await res.json()) as AgentResponse & { error?: string };
+      const data = (await res.json()) as AgentResponse & {
+        error?: string;
+        retryAfterSec?: number;
+      };
+      if (res.status === 429) {
+        const retryHeader = Number(res.headers.get("Retry-After"));
+        const retrySec =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : typeof data.retryAfterSec === "number" && data.retryAfterSec > 0
+              ? data.retryAfterSec
+              : 30;
+        throw new Error(data.error || copy.rateLimited(Math.ceil(retrySec)));
+      }
       if (!res.ok) throw new Error(data.error || "Could not read photo.");
 
       setRows(data.extractedRows || []);

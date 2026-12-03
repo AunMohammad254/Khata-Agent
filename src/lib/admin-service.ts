@@ -7,6 +7,7 @@ import type {
   AdminOverviewResponse,
   AdminShopSummary,
   AdminShopsResponse,
+  AiTokenUsage,
   ExecutedAction,
   ShopStatus,
   TransactionSource,
@@ -45,6 +46,7 @@ export interface AgentTelemetryInput {
   importedCreditPKR?: number;
   importedPaymentPKR?: number;
   errorCode?: string;
+  usage?: AiTokenUsage;
 }
 
 /**
@@ -89,6 +91,10 @@ export async function recordAgentTelemetry(
     const auditRef = db.collection("admin_audit_logs").doc();
     const shopRef = db.collection("shops").doc(input.shopId);
 
+    const isRateLimited =
+      input.errorCode === "RATE_LIMITED" || input.errorCode === "UPSTREAM_RATE_LIMITED";
+    const totalTokens = Math.max(0, Math.round(input.usage?.totalTokens ?? 0));
+
     const batch = db.batch();
     batch.set(
       dailyRef,
@@ -96,6 +102,7 @@ export async function recordAgentTelemetry(
         date: dateKey,
         agentRequestsTotal: FieldValue.increment(1),
         agentRequestsFailed: FieldValue.increment(input.status === "error" ? 1 : 0),
+        rateLimitedRequests: FieldValue.increment(isRateLimited ? 1 : 0),
         voiceRequests: FieldValue.increment(input.source === "voice" ? 1 : 0),
         textRequests: FieldValue.increment(input.source === "text" ? 1 : 0),
         photoImports: FieldValue.increment(input.kind === "photo_import" ? 1 : 0),
@@ -106,6 +113,7 @@ export async function recordAgentTelemetry(
         undoCount: FieldValue.increment(undoCount),
         remindersDraftedCount: FieldValue.increment(remindersCount),
         totalLatencyMs: FieldValue.increment(Math.max(0, Math.round(input.latencyMs))),
+        totalTokens: FieldValue.increment(totalTokens),
       },
       { merge: true }
     );
@@ -117,6 +125,12 @@ export async function recordAgentTelemetry(
       source: input.source,
       toolsCalled: actions.map((a) => a.tool),
       latencyMs: Math.max(0, Math.round(input.latencyMs)),
+      ...(input.usage
+        ? {
+            totalTokens,
+            modelCalls: Math.max(0, Math.round(input.usage.modelCalls)),
+          }
+        : {}),
       status: input.status,
       ...(input.errorCode ? { errorCode: input.errorCode.slice(0, 80) } : {}),
       createdAt: now.toISOString(),
@@ -199,6 +213,7 @@ export async function getAdminOverview(
       date: key,
       agentRequestsTotal: Number(d.agentRequestsTotal || 0),
       agentRequestsFailed: Number(d.agentRequestsFailed || 0),
+      rateLimitedRequests: Number(d.rateLimitedRequests || 0),
       voiceRequests: Number(d.voiceRequests || 0),
       textRequests: Number(d.textRequests || 0),
       photoImports: Number(d.photoImports || 0),
@@ -209,6 +224,7 @@ export async function getAdminOverview(
       undoCount: Number(d.undoCount || 0),
       remindersDraftedCount: Number(d.remindersDraftedCount || 0),
       totalLatencyMs: Number(d.totalLatencyMs || 0),
+      totalTokens: Number(d.totalTokens || 0),
     });
   }
 
@@ -218,6 +234,7 @@ export async function getAdminOverview(
         date,
         agentRequestsTotal: 0,
         agentRequestsFailed: 0,
+        rateLimitedRequests: 0,
         voiceRequests: 0,
         textRequests: 0,
         photoImports: 0,
@@ -228,6 +245,7 @@ export async function getAdminOverview(
         undoCount: 0,
         remindersDraftedCount: 0,
         totalLatencyMs: 0,
+        totalTokens: 0,
       }
   );
 
@@ -235,6 +253,7 @@ export async function getAdminOverview(
     (acc, m) => ({
       agentRequestsTotal: acc.agentRequestsTotal + m.agentRequestsTotal,
       agentRequestsFailed: acc.agentRequestsFailed + m.agentRequestsFailed,
+      rateLimitedRequests: acc.rateLimitedRequests + m.rateLimitedRequests,
       voiceRequests: acc.voiceRequests + m.voiceRequests,
       textRequests: acc.textRequests + m.textRequests,
       photoImports: acc.photoImports + m.photoImports,
@@ -243,10 +262,12 @@ export async function getAdminOverview(
       undoCount: acc.undoCount + m.undoCount,
       remindersDraftedCount: acc.remindersDraftedCount + m.remindersDraftedCount,
       totalLatencyMs: acc.totalLatencyMs + m.totalLatencyMs,
+      totalTokens: acc.totalTokens + m.totalTokens,
     }),
     {
       agentRequestsTotal: 0,
       agentRequestsFailed: 0,
+      rateLimitedRequests: 0,
       voiceRequests: 0,
       textRequests: 0,
       photoImports: 0,
@@ -255,6 +276,7 @@ export async function getAdminOverview(
       undoCount: 0,
       remindersDraftedCount: 0,
       totalLatencyMs: 0,
+      totalTokens: 0,
     }
   );
 
@@ -289,8 +311,10 @@ export async function getAdminOverview(
     totals: {
       agentRequestsTotal: totalsAcc.agentRequestsTotal,
       agentRequestsFailed: totalsAcc.agentRequestsFailed,
+      rateLimitedRequests: totalsAcc.rateLimitedRequests,
       successRatePct,
       avgLatencyMs,
+      totalTokens: totalsAcc.totalTokens,
       voiceRequests: totalsAcc.voiceRequests,
       textRequests: totalsAcc.textRequests,
       photoImports: totalsAcc.photoImports,
@@ -410,6 +434,8 @@ export async function listAdminAuditLogs(
           : undefined,
       toolsCalled: Array.isArray(d.toolsCalled) ? d.toolsCalled.map(String) : undefined,
       latencyMs: typeof d.latencyMs === "number" ? d.latencyMs : undefined,
+      totalTokens: typeof d.totalTokens === "number" ? d.totalTokens : undefined,
+      modelCalls: typeof d.modelCalls === "number" ? d.modelCalls : undefined,
       status: d.status === "error" ? "error" : "ok",
       errorCode: typeof d.errorCode === "string" ? d.errorCode : undefined,
       action: typeof d.action === "string" ? d.action : undefined,

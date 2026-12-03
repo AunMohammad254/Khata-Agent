@@ -13,6 +13,7 @@ import {
 } from "./ledger-service";
 import type {
   AgentResponse,
+  AiTokenUsage,
   DisambiguationOption,
   ExecutedAction,
   ExtractedLedgerRow,
@@ -20,6 +21,26 @@ import type {
   ScriptLanguage,
   TransactionSource,
 } from "./types";
+
+export const AGENT_MAX_OUTPUT_TOKENS = 1024;
+export const PHOTO_OCR_MAX_OUTPUT_TOKENS = 2048;
+
+function addUsageMetadata(
+  acc: AiTokenUsage,
+  usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  }
+): void {
+  const prompt = Number(usageMetadata?.promptTokenCount || 0);
+  const output = Number(usageMetadata?.candidatesTokenCount || 0);
+  const total = Number(usageMetadata?.totalTokenCount || prompt + output);
+  acc.promptTokens += prompt;
+  acc.outputTokens += output;
+  acc.totalTokens += total;
+  acc.modelCalls += 1;
+}
 
 let cachedAi: GoogleGenAI | null = null;
 
@@ -298,6 +319,7 @@ export async function runMunshiAgent(params: {
 
   const systemInstruction = buildSystemInstruction(params.language, Boolean(params.audio));
   let finalText = "";
+  const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
   for (let step = 0; step < 6; step++) {
     const res = await ai.models.generateContent({
@@ -306,9 +328,11 @@ export async function runMunshiAgent(params: {
       config: {
         systemInstruction,
         temperature: 0.2,
+        maxOutputTokens: AGENT_MAX_OUTPUT_TOKENS,
         tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
       },
     });
+    addUsageMetadata(usage, res.usageMetadata);
 
     const calls = res.functionCalls;
     if (!calls || calls.length === 0) {
@@ -549,6 +573,7 @@ export async function runMunshiAgent(params: {
         : undefined,
     reminder: reminderResult,
     updatedCustomers,
+    usage,
   };
 }
 
@@ -557,7 +582,7 @@ export async function extractLedgerFromImage(params: {
   mimeType: string;
   language: ScriptLanguage;
   aiClient?: GoogleGenAI;
-}): Promise<{ rows: ExtractedLedgerRow[]; reply: string }> {
+}): Promise<{ rows: ExtractedLedgerRow[]; reply: string; usage: AiTokenUsage }> {
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
     return {
       rows: [
@@ -568,10 +593,12 @@ export async function extractLedgerFromImage(params: {
         params.language === "urdu"
           ? "رجسٹر سے 2 اندراج پڑھ لیے ہیں۔ چیک کر کے محفوظ کر لیں۔"
           : "Register se 2 entries parh li hain. Check kar ke save kar lein.",
+      usage: { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 },
     };
   }
   const ai = params.aiClient ?? getVertexAI();
   const model = getGeminiModel();
+  const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
   const res = await ai.models.generateContent({
     model,
@@ -600,6 +627,7 @@ Return ONLY JSON matching the schema.`,
     ],
     config: {
       temperature: 0.1,
+      maxOutputTokens: PHOTO_OCR_MAX_OUTPUT_TOKENS,
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -623,6 +651,7 @@ Return ONLY JSON matching the schema.`,
       },
     },
   });
+  addUsageMetadata(usage, res.usageMetadata);
 
   let rawRows: Array<Record<string, unknown>> = [];
   try {
@@ -657,7 +686,7 @@ Return ONLY JSON matching the schema.`,
         ? "تصویر سے کوئی واضح اندراج نہیں ملا۔ برائے مہربانی صاف روشنی میں دوبارہ تصویر لیں۔"
         : "Photo se koi saaf entry nahi mili. Roshni mein dobara photo lein.";
 
-  return { rows, reply };
+  return { rows, reply, usage };
 }
 
 async function runMockMunshiAgent(params: {

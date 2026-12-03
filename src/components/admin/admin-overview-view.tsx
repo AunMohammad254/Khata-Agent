@@ -137,7 +137,14 @@ export function AdminOverviewView() {
                   <Clock className="size-4 text-sky-400" />
                 </div>
                 <p className="ltr-nums mt-2 text-2xl font-extrabold">{data.totals.avgLatencyMs}ms</p>
-                <p className="mt-1 text-[11px] text-muted-foreground">Vertex AI Gemini Flash</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  {(data.totals.totalTokens ?? 0) > 0
+                    ? `${(data.totals.totalTokens ?? 0).toLocaleString("en-PK")} tokens`
+                    : "Vertex AI Gemini Flash"}
+                  {(data.totals.rateLimitedRequests ?? 0) > 0
+                    ? ` · ${data.totals.rateLimitedRequests} throttled`
+                    : ""}
+                </p>
               </div>
             </div>
 

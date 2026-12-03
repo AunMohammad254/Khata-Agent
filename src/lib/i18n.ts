@@ -59,6 +59,7 @@ export interface UiCopy {
   savePhone: string;
   addPhonePlaceholder: string;
   idleIslandTitle: string;
+  rateLimited: (seconds: number) => string;
 }
 
 export const COPY: Record<ScriptLanguage, UiCopy> = {
@@ -121,6 +122,7 @@ export const COPY: Record<ScriptLanguage, UiCopy> = {
     savePhone: "Save",
     addPhonePlaceholder: "+92 300 1234567",
     idleIslandTitle: "Munshi tayar hai · Bol kar likhein",
+    rateLimited: (s) => `Thori dair ruk kar dobara koshish karein (${s}s).`,
   },
   urdu: {
     appName: "منشی",
@@ -181,5 +183,6 @@ export const COPY: Record<ScriptLanguage, UiCopy> = {
     savePhone: "محفوظ",
     addPhonePlaceholder: "+92 300 1234567",
     idleIslandTitle: "منشی تیار ہے · بول کر لکھیں",
+    rateLimited: (s) => `تھوڑی دیر رک کر دوبارہ کوشش کریں (${s} سیکنڈ)۔`,
   },
 };
