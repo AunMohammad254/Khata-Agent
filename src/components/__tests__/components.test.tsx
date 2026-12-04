@@ -32,7 +32,9 @@ mock.module("@/components/providers/auth-provider", () => ({
   AuthProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-const { AppPreferencesProvider } = await import("../providers/app-preferences-provider.tsx");
+const { AppPreferencesProvider, useAppPreferences, useSpeech } = await import(
+  "../providers/app-preferences-provider.tsx"
+);
 const { BrandMark } = await import("../ui/brand-mark.tsx");
 const { VoiceOrb } = await import("../ui/voice-orb.tsx");
 const { MorphingDynamicIsland } = await import("../ui/morphing-dynamic-island.tsx");
@@ -91,6 +93,118 @@ describe("21st.dev UI Primitives", () => {
     assert.ok(getByRole("status").textContent?.includes("Thinking"));
   });
 
+  it("VoiceOrb schedules 0 rAF calls when idle or paused, and pauses on visibilitychange", () => {
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancel = globalThis.cancelAnimationFrame;
+    let rafCalls = 0;
+    let cancelCalls = 0;
+    globalThis.requestAnimationFrame = (() => {
+      rafCalls++;
+      return rafCalls;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {
+      cancelCalls++;
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      const { container, rerender, unmount } = wrap(
+        <VoiceOrb mode="idle" variant="dock" />
+      );
+      assert.equal(rafCalls, 0);
+      // Halo should use radial-gradient without GPU-expensive blur-2xl filter
+      assert.equal(container.querySelector(".blur-2xl"), null);
+
+      rerender(
+        <AppPreferencesProvider>
+          <VoiceOrb mode="listening" variant="dock" paused={true} />
+        </AppPreferencesProvider>
+      );
+      assert.equal(rafCalls, 0);
+
+      rerender(
+        <AppPreferencesProvider>
+          <VoiceOrb mode="listening" variant="stage" paused={false} />
+        </AppPreferencesProvider>
+      );
+      assert.ok(rafCalls >= 1);
+
+      const callsBeforeHidden = rafCalls;
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.ok(cancelCalls >= 1);
+      assert.equal(rafCalls, callsBeforeHidden);
+
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      assert.ok(rafCalls > callsBeforeHidden);
+
+      unmount();
+    } finally {
+      Object.defineProperty(document, "hidden", { configurable: true, value: false });
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancel;
+    }
+  });
+
+  it("AppPreferencesProvider isolates isSpeaking in SpeechContext without re-rendering preference consumers", () => {
+    let prefRenders = 0;
+    let speechRenders = 0;
+    let triggerStart: (() => void) | undefined;
+    let triggerEnd: (() => void) | undefined;
+
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        cancel: () => {},
+        getVoices: () => [{ lang: "ur-PK", name: "Urdu" }],
+        speak: (u: { onstart?: () => void; onend?: () => void }) => {
+          triggerStart = u.onstart;
+          triggerEnd = u.onend;
+        },
+      },
+    });
+
+    function PrefConsumer() {
+      prefRenders++;
+      const { speakText, theme } = useAppPreferences();
+      return (
+        <button type="button" onClick={() => speakText("Salam")}>
+          pref-{theme}
+        </button>
+      );
+    }
+
+    function SpeechConsumer() {
+      speechRenders++;
+      const { isSpeaking } = useSpeech();
+      return <span>{isSpeaking ? "speaking-now" : "silent-now"}</span>;
+    }
+
+    const { getByText } = render(
+      <AppPreferencesProvider>
+        <PrefConsumer />
+        <SpeechConsumer />
+      </AppPreferencesProvider>
+    );
+
+    const prefBefore = prefRenders;
+    const speechBefore = speechRenders;
+
+    fireEvent.click(getByText("pref-dark"));
+    React.act(() => {
+      triggerStart?.();
+    });
+    assert.ok(getByText("speaking-now"));
+    assert.equal(prefRenders, prefBefore);
+    assert.ok(speechRenders > speechBefore);
+
+    React.act(() => {
+      triggerEnd?.();
+    });
+    assert.ok(getByText("silent-now"));
+    assert.equal(prefRenders, prefBefore);
+  });
+
   it("MorphingDynamicIsland renders idle, processing, complete, and expanded states with Undo", () => {
     let undone = 0;
     let toggled = 0;
@@ -136,8 +250,14 @@ describe("21st.dev UI Primitives", () => {
     assert.ok(getByText("Expanded Action Chip"));
   });
 
-  it("NumberTicker masks balance when privacy toggle is active", () => {
-    const { getByText, rerender } = wrap(<NumberTicker value={45200} masked={false} />);
+  it("NumberTicker jumps on first 0 -> non-zero hydration and masks balance when privacy toggle is active", () => {
+    const { getByText, rerender } = wrap(<NumberTicker value={0} masked={false} />);
+    assert.ok(getByText("Rs 0"));
+    rerender(
+      <AppPreferencesProvider>
+        <NumberTicker value={45200} masked={false} />
+      </AppPreferencesProvider>
+    );
     assert.ok(getByText("Rs 45,200"));
     rerender(
       <AppPreferencesProvider>

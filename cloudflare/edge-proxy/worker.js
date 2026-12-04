@@ -42,7 +42,7 @@ function getCacheRule(pathname, method) {
   return null;
 }
 
-function withEdgeHeaders(originRes, incomingOrigin, originBase, cacheStatus, cacheControl) {
+function withEdgeHeaders(originRes, incomingOrigin, originBase, pathname, cacheStatus, cacheControl) {
   const headers = new Headers(originRes.headers);
 
   // Rewrite origin redirects so clients stay on the Cloudflare edge hostname
@@ -53,6 +53,16 @@ function withEdgeHeaders(originRes, incomingOrigin, originBase, cacheStatus, cac
 
   if (cacheControl && originRes.status >= 200 && originRes.status < 300) {
     headers.set("Cache-Control", cacheControl);
+  } else if (pathname.startsWith("/api/")) {
+    if (!headers.has("Cache-Control")) {
+      headers.set("Cache-Control", "no-store");
+    }
+  } else if (originRes.status >= 200 && originRes.status < 300) {
+    // Cap prerendered Next.js HTML/RSC edge TTL so deploys never serve stale chunk hashes
+    headers.set("Cache-Control", "public, max-age=0, s-maxage=30, stale-while-revalidate=120");
+  } else if (originRes.status >= 500) {
+    // Never allow origin 5xx errors to be cached at the edge
+    headers.set("Cache-Control", "no-store");
   }
 
   headers.set("X-Edge-Cache", cacheStatus);
@@ -69,7 +79,7 @@ function withEdgeHeaders(originRes, incomingOrigin, originBase, cacheStatus, cac
   });
 }
 
-export default {
+const edgeProxyWorker = {
   async fetch(request, env, ctx) {
     const originBase = (env.ORIGIN_URL || "").replace(/\/+$/, "");
     if (!originBase) {
@@ -165,6 +175,7 @@ export default {
       originRes,
       incomingUrl.origin,
       originBase,
+      incomingUrl.pathname,
       cacheStatus,
       cacheRule?.cacheControl
     );
@@ -193,3 +204,5 @@ export default {
     return clientRes;
   },
 };
+
+export default edgeProxyWorker;

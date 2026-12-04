@@ -259,6 +259,7 @@ export function VoiceOrb({
       : mode === "listening"
         ? "from-teal-200 via-emerald-400 to-cyan-500 shadow-emerald-500/50"
         : "from-emerald-200 via-emerald-500 to-teal-600 shadow-emerald-500/40";
+  const haloGradient = getHaloGradient(mode);
 
   return (
     <div
@@ -280,15 +281,21 @@ export function VoiceOrb({
           isDock ? "size-[76px]" : "size-52 sm:size-56"
         )}
       >
-        {/* Ambient luminous halo */}
+        {/* Ambient luminous halo (pre-faded radial gradient, zero GPU blur filter) */}
         <span
           ref={haloRef}
           aria-hidden="true"
           className={cn(
-            "pointer-events-none absolute inset-0 rounded-full bg-gradient-to-br blur-2xl transition-opacity duration-300",
-            coreGradient,
-            mode === "idle" ? "opacity-35" : "opacity-60"
+            "pointer-events-none absolute rounded-full transition-opacity duration-300",
+            isDock ? "-inset-3" : "-inset-4",
+            mode === "idle" ? "opacity-75" : "opacity-100",
+            mode === "idle" && !paused && "animate-pulse"
           )}
+          style={{
+            background: haloGradient,
+            transform: "scale(0.89)",
+            willChange: "transform, opacity",
+          }}
         />
 
         {/* Outer breathing acoustic ring */}
@@ -299,6 +306,7 @@ export function VoiceOrb({
             "pointer-events-none absolute rounded-full border border-emerald-400/30",
             isDock ? "-inset-1.5" : "inset-3"
           )}
+          style={{ willChange: "transform, opacity" }}
         />
 
         {/* Inner acoustic ring */}
@@ -309,6 +317,7 @@ export function VoiceOrb({
             "pointer-events-none absolute rounded-full border border-teal-300/35",
             isDock ? "inset-0" : "inset-8"
           )}
+          style={{ willChange: "transform" }}
         />
 
         {/* Core liquid glass sphere */}
@@ -320,6 +329,7 @@ export function VoiceOrb({
             coreGradient,
             isDock ? "size-[68px]" : "size-32 sm:size-36"
           )}
+          style={{ willChange: "transform" }}
         >
           {/* Specular glass top-left highlight */}
           <span className="pointer-events-none absolute inset-0 rounded-full bg-[radial-gradient(circle_at_30%_24%,rgba(255,255,255,0.68),transparent_48%)]" />
@@ -334,12 +344,13 @@ export function VoiceOrb({
                     coreBarRefs.current[i] = el;
                   }}
                   className={cn(
-                    "rounded-full bg-emerald-950/90 transition-transform duration-150",
+                    "rounded-full bg-emerald-950/90",
                     isDock ? "w-[2.5px]" : "w-[3px]"
                   )}
                   style={{
                     height: isDock ? 22 : 34,
                     transform: `scaleY(${(base * 0.45).toFixed(3)})`,
+                    willChange: "transform",
                   }}
                 />
               )

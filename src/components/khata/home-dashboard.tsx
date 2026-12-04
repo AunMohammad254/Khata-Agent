@@ -27,11 +27,114 @@ import { BrandMark } from "@/components/ui/brand-mark";
 import { MorphingDynamicIsland, type IslandState } from "@/components/ui/morphing-dynamic-island";
 import { NumberTicker } from "@/components/ui/number-ticker";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
-import type { AgentResponse, Customer, CustomerListResponse } from "@/lib/types";
+import type { AgentResponse, Customer, CustomerListResponse, ScriptLanguage } from "@/lib/types";
 import { formatPKR, formatRelativeTime } from "@/lib/utils";
 import { buildReminderMessages, buildWhatsAppLink } from "@/lib/validation";
 
 type SortMode = "amount" | "oldest" | "all";
+
+interface CustomerRowProps {
+  customer: Customer;
+  isExpanded: boolean;
+  hideBalance: boolean;
+  language: ScriptLanguage;
+  shopName: string;
+  clearedLabel: string;
+  whatsappReminderLabel: string;
+  hisaabDekheinLabel: string;
+  onToggle: (id: string) => void;
+}
+
+const CustomerRow = React.memo(function CustomerRow({
+  customer: c,
+  isExpanded,
+  hideBalance,
+  language,
+  shopName,
+  clearedLabel,
+  whatsappReminderLabel,
+  hisaabDekheinLabel,
+  onToggle,
+}: CustomerRowProps) {
+  const isCleared = c.balance <= 0;
+  const waLink = React.useMemo(() => {
+    if (!isExpanded) return "";
+    const { messageUrdu } = buildReminderMessages(c.name, c.balance, shopName, "polite");
+    return buildWhatsAppLink(c.phone, messageUrdu);
+  }, [isExpanded, c.name, c.balance, c.phone, shopName]);
+
+  return (
+    <div
+      onClick={() => onToggle(c.id)}
+      className={`spotlight-card cursor-pointer rounded-2xl border bg-card p-4 ${
+        isExpanded ? "spotlight-card-active" : "border-border"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="grid size-11 shrink-0 place-items-center rounded-2xl border border-border bg-secondary text-sm font-bold text-foreground">
+            {c.name.slice(0, 1).toUpperCase()}
+          </span>
+          <div className="min-w-0">
+            <h3 className="truncate text-[15px] font-semibold text-foreground">{c.name}</h3>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              {c.lastItem ? `${c.lastItem} · ` : ""}
+              {formatRelativeTime(c.lastActivityAt, language)}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2" dir="ltr">
+          {isCleared ? (
+            <span className="rounded-full bg-[var(--wapas-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--wapas)]">
+              {clearedLabel}
+            </span>
+          ) : (
+            <span className="ltr-nums text-[15px] font-bold text-[var(--udhaar)]">
+              {hideBalance ? "Rs •••" : formatPKR(c.balance)}
+            </span>
+          )}
+          <ChevronDown
+            className={`size-4 text-muted-foreground transition-transform duration-200 ${
+              isExpanded ? "rotate-180" : ""
+            }`}
+          />
+        </div>
+      </div>
+
+      {/* Smooth Inline Expanded Actions (CSS grid-template-rows, zero Framer layout projection) */}
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
+          isExpanded ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden">
+          {isExpanded && (
+            <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-border pt-3.5">
+              <a
+                href={waLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-bold text-emerald-950 transition hover:bg-emerald-400"
+              >
+                <MessageCircle className="size-4" />
+                <span className="truncate">{whatsappReminderLabel}</span>
+              </a>
+              <Link
+                href={`/customers/${c.id}`}
+                className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-border bg-secondary px-3 text-xs font-semibold text-foreground transition hover:border-emerald-500/50"
+              >
+                <span className="truncate">{hisaabDekheinLabel}</span>
+                <ArrowRight className="size-3.5" />
+              </Link>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 export function HomeDashboard() {
   const { theme, language, copy, toggleTheme, setLanguage, speakText, stopSpeaking } =
@@ -63,7 +166,7 @@ export function HomeDashboard() {
   const sessionIdRef = React.useRef<string>(`sess-${Date.now()}`);
   const cooldownUntilRef = React.useRef<number>(0);
   const [orbMode, setOrbMode] = React.useState<VoiceOrbMode>("idle");
-  const [recordingSeconds, setRecordingSeconds] = React.useState(0);
+  const [recordingStartedAt, setRecordingStartedAt] = React.useState<number | null>(null);
   const [lastResponse, setLastResponse] = React.useState<AgentResponse | null>(null);
   const [agentError, setAgentError] = React.useState<string | null>(null);
   const [toast, setToast] = React.useState<string | null>(null);
@@ -73,7 +176,6 @@ export function HomeDashboard() {
   const streamRef = React.useRef<MediaStream | null>(null);
   const chunksRef = React.useRef<Blob[]>([]);
   const cancelledRef = React.useRef(false);
-  const timerRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
   const audioContextRef = React.useRef<AudioContext | null>(null);
   const analyserRafRef = React.useRef<number>(0);
   const audioLevelRef = React.useRef<number>(0);
@@ -103,10 +205,6 @@ export function HomeDashboard() {
   }, [loadCustomers]);
 
   const cleanupAudioHardware = React.useCallback(() => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
     if (analyserRafRef.current) {
       cancelAnimationFrame(analyserRafRef.current);
       analyserRafRef.current = 0;
@@ -255,6 +353,7 @@ export function HomeDashboard() {
         const recordedMime = recorder.mimeType || mimeType || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: recordedMime });
         cleanupAudioHardware();
+        setRecordingStartedAt(null);
 
         if (wasCancelled || blob.size < 400) {
           setOrbMode("idle");
@@ -266,12 +365,10 @@ export function HomeDashboard() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setOrbMode("listening");
-      setRecordingSeconds(0);
-      timerRef.current = setInterval(() => {
-        setRecordingSeconds((s) => s + 1);
-      }, 1000);
+      setRecordingStartedAt(Date.now());
     } catch {
       cleanupAudioHardware();
+      setRecordingStartedAt(null);
       setOrbMode("idle");
       setAgentError(
         language === "urdu"
@@ -296,6 +393,7 @@ export function HomeDashboard() {
       rec.stop();
     } else {
       cleanupAudioHardware();
+      setRecordingStartedAt(null);
       setOrbMode("idle");
     }
   }, [cleanupAudioHardware]);
@@ -340,9 +438,11 @@ export function HomeDashboard() {
     speakText(msg);
   };
 
+  const deferredSearchQuery = React.useDeferredValue(searchQuery);
+
   // Filtered & sorted customers
   const visibleCustomers = React.useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     let list = summary.customers.filter((c) => {
       if (sortMode !== "all" && c.balance <= 0) return false;
       if (!q) return true;
@@ -358,7 +458,11 @@ export function HomeDashboard() {
       list = [...list].sort((a, b) => b.balance - a.balance);
     }
     return list;
-  }, [summary.customers, sortMode, searchQuery]);
+  }, [summary.customers, sortMode, deferredSearchQuery]);
+
+  const handleToggleCustomer = React.useCallback((id: string) => {
+    setExpandedId((prev) => (prev === id ? null : id));
+  }, []);
 
   // Ratio bar proportions for Bento Hero
   const ratioTotal = Math.max(1, summary.todayVasooli + summary.totalBaqi);
@@ -377,11 +481,6 @@ export function HomeDashboard() {
           ? "expanded"
           : "complete"
         : "idle";
-
-  const quickWaLink = (c: Customer) => {
-    const { messageUrdu } = buildReminderMessages(c.name, c.balance, summary.shopName, "polite");
-    return buildWhatsAppLink(c.phone, messageUrdu);
-  };
 
   return (
     <div className="relative min-h-dvh overflow-x-hidden pb-32">
@@ -642,87 +741,20 @@ export function HomeDashboard() {
               </button>
             </div>
           ) : (
-            visibleCustomers.map((c) => {
-              const isExpanded = expandedId === c.id;
-              const isCleared = c.balance <= 0;
-              return (
-                <motion.div
-                  key={c.id}
-                  layout
-                  onClick={() => setExpandedId(isExpanded ? null : c.id)}
-                  className={`spotlight-card cursor-pointer rounded-2xl border bg-card p-4 ${
-                    isExpanded ? "spotlight-card-active" : "border-border"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span className="grid size-11 shrink-0 place-items-center rounded-2xl border border-border bg-secondary text-sm font-bold text-foreground">
-                        {c.name.slice(0, 1).toUpperCase()}
-                      </span>
-                      <div className="min-w-0">
-                        <h3 className="truncate text-[15px] font-semibold text-foreground">
-                          {c.name}
-                        </h3>
-                        <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                          {c.lastItem ? `${c.lastItem} · ` : ""}
-                          {formatRelativeTime(c.lastActivityAt, language)}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2" dir="ltr">
-                      {isCleared ? (
-                        <span className="rounded-full bg-[var(--wapas-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--wapas)]">
-                          {copy.cleared}
-                        </span>
-                      ) : (
-                        <span className="ltr-nums text-[15px] font-bold text-[var(--udhaar)]">
-                          {hideBalance ? "Rs •••" : formatPKR(c.balance)}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`size-4 text-muted-foreground transition-transform duration-200 ${
-                          isExpanded ? "rotate-180" : ""
-                        }`}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Smooth Inline Expanded Actions (Concept C) */}
-                  <AnimatePresence initial={false}>
-                    {isExpanded && (
-                      <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: "auto" }}
-                        exit={{ opacity: 0, height: 0 }}
-                        transition={{ duration: 0.22 }}
-                        onClick={(e) => e.stopPropagation()}
-                        className="overflow-hidden"
-                      >
-                        <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-border pt-3.5">
-                          <a
-                            href={quickWaLink(c)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-3 text-xs font-bold text-emerald-950 transition hover:bg-emerald-400"
-                          >
-                            <MessageCircle className="size-4" />
-                            <span className="truncate">{copy.whatsappReminder}</span>
-                          </a>
-                          <Link
-                            href={`/customers/${c.id}`}
-                            className="inline-flex h-11 items-center justify-center gap-1.5 rounded-xl border border-border bg-secondary px-3 text-xs font-semibold text-foreground transition hover:border-emerald-500/50"
-                          >
-                            <span className="truncate">{copy.hisaabDekhein}</span>
-                            <ArrowRight className="size-3.5" />
-                          </Link>
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </motion.div>
-              );
-            })
+            visibleCustomers.map((c) => (
+              <CustomerRow
+                key={c.id}
+                customer={c}
+                isExpanded={expandedId === c.id}
+                hideBalance={hideBalance}
+                language={language}
+                shopName={summary.shopName}
+                clearedLabel={copy.cleared}
+                whatsappReminderLabel={copy.whatsappReminder}
+                hisaabDekheinLabel={copy.hisaabDekhein}
+                onToggle={handleToggleCustomer}
+              />
+            ))
           )}
         </section>
       </div>
@@ -750,6 +782,7 @@ export function HomeDashboard() {
           <div className="-my-5">
             <VoiceOrb
               mode={orbMode === "thinking" ? "thinking" : "idle"}
+              paused={voiceStageOpen}
               audioLevelRef={audioLevelRef}
               variant="dock"
               showWaveform={false}
@@ -790,7 +823,7 @@ export function HomeDashboard() {
         open={voiceStageOpen}
         orbMode={orbMode}
         audioLevelRef={audioLevelRef}
-        recordingSeconds={recordingSeconds}
+        recordingStartedAt={recordingStartedAt}
         response={lastResponse}
         error={agentError}
         onClose={() => {
