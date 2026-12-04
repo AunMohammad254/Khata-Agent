@@ -1,5 +1,13 @@
 import { getApps, initializeApp, type FirebaseApp } from "firebase/app";
-import { connectAuthEmulator, getAuth, GoogleAuthProvider, type Auth } from "firebase/auth";
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  type Auth,
+} from "firebase/auth";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
@@ -11,6 +19,7 @@ const firebaseConfig = {
 };
 
 let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
 let emulatorConnected = false;
 
 export function getFirebaseApp(): FirebaseApp {
@@ -21,14 +30,32 @@ export function getFirebaseApp(): FirebaseApp {
 }
 
 export function getFirebaseAuth(): Auth {
-  const auth = getAuth(getFirebaseApp());
+  if (!cachedAuth) {
+    const app = getFirebaseApp();
+    if (typeof window !== "undefined") {
+      try {
+        cachedAuth = initializeAuth(app, {
+          persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+          popupRedirectResolver: browserPopupRedirectResolver,
+        });
+      } catch {
+        cachedAuth = getAuth(app);
+      }
+    } else {
+      cachedAuth = getAuth(app);
+    }
+  }
+
+  const auth = cachedAuth;
   if (
     !emulatorConnected &&
     process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATOR === "true" &&
     typeof window !== "undefined"
   ) {
-    connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
     emulatorConnected = true;
+    void import("firebase/auth").then(({ connectAuthEmulator }) => {
+      connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+    });
   }
   return auth;
 }

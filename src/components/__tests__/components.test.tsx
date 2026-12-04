@@ -423,9 +423,11 @@ describe("Khata Feature Screens & Accessibility", () => {
     assert.ok(getByText("Rs •••••"));
   });
 
-  it("CustomerDetailView toggles Naram/Sakht reminder tone and renders undone audit row", async () => {
-    mockFetchImpl = async () =>
-      new Response(
+  it("CustomerDetailView toggles Naram/Sakht reminder tone with 0 extra fetches and renders undone audit row", async () => {
+    let detailFetches = 0;
+    mockFetchImpl = async () => {
+      detailFetches++;
+      return new Response(
         JSON.stringify({
           customer: {
             id: "c1",
@@ -463,13 +465,16 @@ describe("Khata Feature Screens & Accessibility", () => {
         }),
         { status: 200 }
       );
+    };
 
     const { getByText } = wrap(<CustomerDetailView customerId="c1" />);
     await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala")));
     assert.ok(getByText("Cancelled"));
+    assert.equal(detailFetches, 1);
 
     fireEvent.click(getByText("Sakht"));
     await waitFor(() => assert.ok(getByText(/clear karwa dein/i)));
+    assert.equal(detailFetches, 1);
   });
 
   it("PhotoImportModal uploads image, edits rows, adds/deletes rows, and saves all entries", async () => {
@@ -601,7 +606,7 @@ describe("Khata Feature Screens & Accessibility", () => {
       return new Response(JSON.stringify({}), { status: 200 });
     };
 
-    const { getByText, getByPlaceholderText, getByLabelText } = wrap(<HomeDashboard />);
+    const { getByText, findByText, getByPlaceholderText, getByLabelText } = wrap(<HomeDashboard />);
     await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala")));
 
     fireEvent.click(getByText("Purana"));
@@ -615,7 +620,7 @@ describe("Khata Feature Screens & Accessibility", () => {
 
     // Keyboard drawer -> send command -> VoiceStageOverlay opens with reply
     fireEvent.click(getByLabelText("Type command"));
-    fireEvent.click(getByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
+    fireEvent.click(await findByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
     await waitFor(() => assert.ok(getByText("Ali bhai ke 300 wapas likh diye.")));
   });
 
@@ -649,17 +654,17 @@ describe("Khata Feature Screens & Accessibility", () => {
       return new Response(JSON.stringify({}), { status: 200 });
     };
 
-    const { getByText, getByLabelText } = wrap(<HomeDashboard />);
+    const { getByText, findByText, getByLabelText } = wrap(<HomeDashboard />);
     await waitFor(() => assert.ok(getByText("Khata abhi khali hai")));
 
     fireEvent.click(getByLabelText("Type command"));
-    fireEvent.click(getByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
+    fireEvent.click(await findByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
     await waitFor(() => assert.ok(getByText(/Bohat zyada requests/i)));
     assert.equal(agentCalls, 1);
 
     // Sending again immediately hits client cooldown instead of another network call
     fireEvent.click(getByLabelText("Type command"));
-    fireEvent.click(getByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
+    fireEvent.click(await findByText("Ali ne 300 wapas diye aur 200 ka aata le gaya"));
     await waitFor(() => assert.ok(getByText(/Thori dair ruk kar/i)));
     assert.equal(agentCalls, 1);
   });
@@ -773,13 +778,13 @@ describe("Khata Feature Screens & Accessibility", () => {
       return new Response(JSON.stringify({}), { status: 200 });
     };
 
-    const { getByText, getAllByText, getByLabelText } = wrap(<HomeDashboard />);
+    const { getByText, findByText, getAllByText, getByLabelText } = wrap(<HomeDashboard />);
     await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala")));
     assert.equal(customerFetches, 1);
 
     // Send agent command returning affectedCustomers + summaryDelta
     fireEvent.click(getByLabelText("Type command"));
-    fireEvent.click(getByText("Ahmed ne 500 ka doodh udhaar liya"));
+    fireEvent.click(await findByText("Ahmed ne 500 ka doodh udhaar liya"));
     await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala ke 500 udhaar likh diye.")));
     await waitFor(() => assert.ok(getAllByText("Rs 2,200").length >= 1));
     assert.equal(agentCalls, 1);
@@ -792,6 +797,69 @@ describe("Khata Feature Screens & Accessibility", () => {
     assert.equal(undoCalls, 1);
     assert.equal(agentCalls, 1);
     assert.equal(customerFetches, 1);
+  });
+
+  it("HomeDashboard hydrates instantly from localStorage SWR cache while revalidating in background", async () => {
+    const nowIso = new Date().toISOString();
+    localStorage.setItem(
+      "khata-summary-v1:shop-a",
+      JSON.stringify({
+        shopName: "Cached Kiryana",
+        totalBaqi: 1200,
+        todayVasooli: 100,
+        todayCredit: 200,
+        owedCount: 1,
+        customers: [
+          {
+            id: "c-cached",
+            name: "Cached Bilal",
+            aliases: ["bilal"],
+            balance: 1200,
+            lastActivityAt: nowIso,
+            lastItem: "Chai",
+            createdAt: nowIso,
+          },
+        ],
+      })
+    );
+
+    let resolveFetch!: (res: Response) => void;
+    mockFetchImpl = () =>
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+
+    const { getByText } = wrap(<HomeDashboard />);
+    // Immediately hydrated from localStorage before /api/customers resolves
+    assert.ok(getByText("Cached Bilal"));
+
+    // Resolve background revalidation with fresh data
+    resolveFetch(
+      new Response(
+        JSON.stringify({
+          shopName: "Fresh Kiryana",
+          totalBaqi: 2400,
+          todayVasooli: 300,
+          todayCredit: 400,
+          owedCount: 1,
+          customers: [
+            {
+              id: "c-fresh",
+              name: "Fresh Usman",
+              aliases: ["usman"],
+              balance: 2400,
+              lastActivityAt: nowIso,
+              lastItem: "Aata",
+              createdAt: nowIso,
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+
+    await waitFor(() => assert.ok(getByText("Fresh Usman")));
+    assert.ok(localStorage.getItem("khata-summary-v1:shop-a")?.includes("Fresh Usman"));
   });
 
   it("AppPreferencesProvider selects script-appropriate TTS voice for Urdu vs Roman Urdu", () => {

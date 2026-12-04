@@ -14,6 +14,8 @@ const { GET: getAdminOverview } = await import("../admin/overview/route.ts");
 const { GET: getAdminShops } = await import("../admin/shops/route.ts");
 const { PATCH: patchAdminShop } = await import("../admin/shops/[shopId]/route.ts");
 const { GET: getAdminAudit } = await import("../admin/audit/route.ts");
+const { clearAdminOverviewCache } = await import("@/lib/admin-service");
+const { invalidateShopStatusCache } = await import("@/lib/auth-server");
 
 const prevMock = process.env.MUNSHI_MOCK_AI;
 const prevAllowEmails = process.env.ADMIN_ALLOWLIST_EMAILS;
@@ -22,6 +24,8 @@ const prevPerDay = process.env.AI_RATE_LIMIT_PER_DAY;
 
 beforeEach(() => {
   resetFirebaseMocks();
+  clearAdminOverviewCache();
+  invalidateShopStatusCache();
   process.env.MUNSHI_MOCK_AI = "true";
   process.env.ADMIN_ALLOWLIST_EMAILS = "aunmohammad254@gmail.com";
   delete process.env.AI_RATE_LIMIT_PER_MINUTE;
@@ -72,6 +76,24 @@ describe("Shop & Agent API routes", () => {
       new Request("http://localhost/api/customers", { headers: authHeaders("shop-token-a") })
     );
     assert.equal(listRes.status, 200);
+    assert.equal(
+      listRes.headers.get("Cache-Control"),
+      "private, max-age=15, stale-while-revalidate=30"
+    );
+    const etag = listRes.headers.get("ETag");
+    assert.ok(etag && etag.startsWith('W/"'));
+    assert.ok(listRes.headers.get("Server-Timing")?.includes("auth;dur="));
+    assert.ok(listRes.headers.get("Server-Timing")?.includes("db;dur="));
+
+    // Matching If-None-Match returns 304 Not Modified
+    const notModifiedRes = await getCustomers(
+      new Request("http://localhost/api/customers", {
+        headers: authHeaders("shop-token-a", { "If-None-Match": etag }),
+      })
+    );
+    assert.equal(notModifiedRes.status, 304);
+    assert.equal(notModifiedRes.headers.get("ETag"), etag);
+    assert.equal(await notModifiedRes.text(), "");
 
     const targetId = seeded.customers[0].id;
     const detailRes = await getCustomerById(
@@ -81,6 +103,7 @@ describe("Shop & Agent API routes", () => {
       { params: Promise.resolve({ id: targetId }) }
     );
     assert.equal(detailRes.status, 200);
+    assert.ok(detailRes.headers.get("Server-Timing")?.includes("db;dur="));
     const detail = await detailRes.json();
     assert.equal(detail.reminder.tone, "firm");
 
@@ -516,7 +539,13 @@ describe("Admin API routes & suspension enforcement", () => {
     );
     assert.equal(badSuspend.status, 400);
 
-    // Suspend shop-a
+    // Warm shop status TTL cache with active shop-a before suspending
+    const activeBefore = await getCustomers(
+      new Request("http://localhost/api/customers", { headers: authHeaders("shop-token-a") })
+    );
+    assert.equal(activeBefore.status, 200);
+
+    // Suspend shop-a -> must invalidate shop status cache immediately
     const suspendRes = await patchAdminShop(
       new Request("http://localhost/api/admin/shops/shop-a", {
         method: "PATCH",
@@ -527,7 +556,7 @@ describe("Admin API routes & suspension enforcement", () => {
     );
     assert.equal(suspendRes.status, 200);
 
-    // Suspended shop-a is now blocked with 403 on shop endpoints!
+    // Suspended shop-a is immediately blocked with 403 (cache invalidated!)
     const blockedShop = await getCustomers(
       new Request("http://localhost/api/customers", { headers: authHeaders("shop-token-a") })
     );

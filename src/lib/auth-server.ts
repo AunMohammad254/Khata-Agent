@@ -53,10 +53,36 @@ export interface AuthDeps {
   checkShopSuspended?: (shopId: string) => Promise<boolean>;
 }
 
+const SHOP_STATUS_TTL_MS = 30_000;
+const SHOP_STATUS_MAX_ENTRIES = 500;
+const shopStatusCache = new Map<string, { suspended: boolean; expiresAt: number }>();
+
+export function invalidateShopStatusCache(shopId?: string): void {
+  if (shopId) {
+    shopStatusCache.delete(shopId);
+  } else {
+    shopStatusCache.clear();
+  }
+}
+
 const defaultCheckShopSuspended = async (shopId: string): Promise<boolean> => {
+  const now = Date.now();
+  const cached = shopStatusCache.get(shopId);
+  if (cached && cached.expiresAt > now) {
+    return cached.suspended;
+  }
+
   try {
     const snap = await getAdminDb().collection("shops").doc(shopId).get();
-    return snap.exists && snap.data()?.status === "suspended";
+    const suspended = snap.exists && snap.data()?.status === "suspended";
+    if (shopStatusCache.size >= SHOP_STATUS_MAX_ENTRIES) {
+      const oldestKey = shopStatusCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        shopStatusCache.delete(oldestKey);
+      }
+    }
+    shopStatusCache.set(shopId, { suspended, expiresAt: now + SHOP_STATUS_TTL_MS });
+    return suspended;
   } catch {
     return false;
   }

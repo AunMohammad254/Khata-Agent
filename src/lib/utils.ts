@@ -2,13 +2,28 @@ import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import type { ScriptLanguage } from "./types";
 
+const PKR_NUMBER_FORMATTER = new Intl.NumberFormat("en-PK");
+const SHORT_DATE_EN_FORMATTER = new Intl.DateTimeFormat("en-PK", {
+  day: "numeric",
+  month: "short",
+});
+const SHORT_DATE_UR_FORMATTER = new Intl.DateTimeFormat("ur-PK", {
+  day: "numeric",
+  month: "short",
+});
+const TIME_EN_FORMATTER = new Intl.DateTimeFormat("en-PK", {
+  hour: "numeric",
+  minute: "2-digit",
+  hour12: true,
+});
+
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
 export function formatPKR(amount: number): string {
   const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
-  const abs = Math.abs(safe).toLocaleString("en-PK");
+  const abs = PKR_NUMBER_FORMATTER.format(Math.abs(safe));
   return safe < 0 ? `-Rs ${abs}` : `Rs ${abs}`;
 }
 
@@ -32,10 +47,7 @@ export function formatRelativeTime(iso: string, lang: ScriptLanguage = "roman"):
     return lang === "urdu" ? `${diffDays} دن پہلے` : `${diffDays} din pehle`;
   }
   const d = new Date(ts);
-  return d.toLocaleDateString(lang === "urdu" ? "ur-PK" : "en-PK", {
-    day: "numeric",
-    month: "short",
-  });
+  return (lang === "urdu" ? SHORT_DATE_UR_FORMATTER : SHORT_DATE_EN_FORMATTER).format(d);
 }
 
 export function formatDateTime(iso: string, lang: ScriptLanguage = "roman"): string {
@@ -48,11 +60,7 @@ export function formatDateTime(iso: string, lang: ScriptLanguage = "roman"): str
     d.getMonth() === now.getMonth() &&
     d.getFullYear() === now.getFullYear();
 
-  const timeStr = d.toLocaleTimeString("en-PK", {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: true,
-  });
+  const timeStr = TIME_EN_FORMATTER.format(d);
 
   if (isToday) {
     return `${lang === "urdu" ? "آج" : "Aaj"}, ${timeStr}`;
@@ -67,5 +75,5 @@ export function formatDateTime(iso: string, lang: ScriptLanguage = "roman"): str
   if (isYesterday) {
     return `${lang === "urdu" ? "کل" : "Kal"}, ${timeStr}`;
   }
-  return `${d.toLocaleDateString("en-PK", { day: "numeric", month: "short" })}, ${timeStr}`;
+  return `${SHORT_DATE_EN_FORMATTER.format(d)}, ${timeStr}`;
 }

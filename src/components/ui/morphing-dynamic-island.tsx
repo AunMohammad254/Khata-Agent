@@ -134,9 +134,9 @@ export function MorphingDynamicIsland({
     : { type: "spring" as const, stiffness: 260, damping: 28, mass: 0.9 };
 
   const swap = {
-    initial: reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, filter: "blur(4px)" },
-    animate: { opacity: 1, scale: 1, filter: "blur(0px)" },
-    exit: reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96, filter: "blur(4px)" },
+    initial: reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96 },
+    animate: { opacity: 1, scale: 1 },
+    exit: reduced ? { opacity: 0 } : { opacity: 0, scale: 0.96 },
     transition: { duration: reduced ? 0 : 0.2, ease: "easeOut" as const },
   };
 
@@ -185,9 +185,6 @@ export function MorphingDynamicIsland({
           {state === "idle" && (
             <motion.div key="idle" {...swap} className="flex h-[42px] items-center justify-center gap-2.5 px-4">
               <span className="relative flex size-2.5 shrink-0">
-                {!reduced && (
-                  <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400/70" />
-                )}
                 <span className="relative inline-flex size-2.5 rounded-full bg-emerald-400" />
               </span>
               <span className="truncate text-xs font-medium tracking-wide text-slate-200">{title}</span>

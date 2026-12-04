@@ -32,6 +32,16 @@ function transactionsCol(shopId: string) {
   return shopRef(shopId).collection("transactions");
 }
 
+const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+
+export function startOfTodayPktIso(now = new Date()): string {
+  const pktDate = new Date(now.getTime() + PKT_OFFSET_MS);
+  const pktMidnightUtcMs =
+    Date.UTC(pktDate.getUTCFullYear(), pktDate.getUTCMonth(), pktDate.getUTCDate()) -
+    PKT_OFFSET_MS;
+  return new Date(pktMidnightUtcMs).toISOString();
+}
+
 let lastTxTimestampMs = 0;
 
 function nextMonotonicIso(): string {
@@ -101,7 +111,7 @@ export async function ensureShopProfile(
     language: "roman",
     createdAt: now,
   };
-  await ref.set(profile);
+  await ref.set({ ...profile, lastActiveAt: now });
   return profile;
 }
 
@@ -116,19 +126,13 @@ export async function listCustomersWithSummary(
   shopId: string,
   ownerName?: string
 ): Promise<CustomerListResponse> {
-  const [profile, customers] = await Promise.all([
+  const todayIso = startOfTodayPktIso();
+
+  const [profile, customers, recentTxSnap] = await Promise.all([
     ensureShopProfile(shopId, ownerName),
     getAllCustomers(shopId),
+    transactionsCol(shopId).where("createdAt", ">=", todayIso).get(),
   ]);
-
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const todayIso = startOfToday.toISOString();
-
-  // Compute today's payments & credits using recent transactions
-  const recentTxSnap = await transactionsCol(shopId)
-    .where("createdAt", ">=", todayIso)
-    .get();
 
   let todayVasooli = 0;
   let todayCredit = 0;
@@ -162,13 +166,13 @@ export async function getCustomerDetail(
   shopId: string,
   customerId: string
 ): Promise<CustomerDetailResponse | null> {
-  const doc = await customersCol(shopId).doc(customerId).get();
+  const [doc, txSnap] = await Promise.all([
+    customersCol(shopId).doc(customerId).get(),
+    transactionsCol(shopId).where("customerId", "==", customerId).get(),
+  ]);
   if (!doc.exists) return null;
 
   const customer = mapCustomer(doc.id, doc.data()!);
-  const txSnap = await transactionsCol(shopId)
-    .where("customerId", "==", customerId)
-    .get();
 
   const transactions = txSnap.docs
     .map((d) => mapTransaction(d.id, d.data()))
@@ -232,11 +236,14 @@ export async function createCustomer(
     lastActivityAt: now,
     createdAt: now,
   };
-  await ref.set(payload);
-  await shopRef(shopId).set(
+  const batch = getAdminDb().batch();
+  batch.set(ref, payload);
+  batch.set(
+    shopRef(shopId),
     { customerCount: FieldValue.increment(1), lastActiveAt: now },
     { merge: true }
   );
+  await batch.commit();
   return mapCustomer(ref.id, payload);
 }
 
@@ -456,9 +463,9 @@ export async function draftReminder(
 
 export async function seedDemoDukaan(shopId: string, ownerName: string) {
   await ensureShopProfile(shopId, ownerName);
-  const existing = await getAllCustomers(shopId);
-  if (existing.length > 0) {
-    return { seeded: false, customersCount: existing.length };
+  const existingSnap = await customersCol(shopId).limit(1).get();
+  if (!existingSnap.empty) {
+    return { seeded: false, customersCount: existingSnap.size };
   }
 
   const now = Date.now();
@@ -587,37 +594,137 @@ export async function importLedgerRows(
     throw new Error("Maximum 50 rows per photo import.");
   }
 
-  const updatedIds = new Set<string>();
-  let importedCount = 0;
+  // Pre-validate every row before any Firestore read/write so bad rows leave 0 partial writes
+  const validatedRows: Array<{
+    name: string;
+    type: TransactionType;
+    amount: number;
+    item?: string;
+    note?: string;
+  }> = [];
 
-  for (const row of rows) {
-    const name = row.customerName?.trim();
-    if (!name) continue;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const name = typeof row?.customerName === "string" ? row.customerName.trim() : "";
+    if (!name || name.length > 80) {
+      throw new Error(`Row ${i + 1}: Customer name must be between 1 and 80 characters.`);
+    }
     const amount = validateAmount(row.amount);
     const type: TransactionType = row.type === "payment" ? "payment" : "credit";
-
-    const existing = await findCustomer(shopId, name);
-    let customerId: string;
-    if (existing.length > 0 && existing[0].score >= 88) {
-      customerId = existing[0].customerId;
-    } else {
-      const created = await createCustomer(shopId, name);
-      customerId = created.id;
-    }
-
-    await recordLedgerTransaction(shopId, {
-      customerId,
+    validatedRows.push({
+      name,
       type,
       amount,
-      item: row.item,
-      note: row.note,
-      source: "photo",
-      rawInput: `Photo import: ${name} ${type} ${amount}${row.item ? ` (${row.item})` : ""}`,
+      item: row.item?.trim() || undefined,
+      note: row.note?.trim() || undefined,
     });
-
-    updatedIds.add(customerId);
-    importedCount++;
   }
 
-  return { importedCount, updatedCustomerIds: Array.from(updatedIds) };
+  // Single customer collection read for the entire batch import
+  const existingCustomers = await getAllCustomers(shopId);
+  const customersPool: Customer[] = existingCustomers.map((c) => ({ ...c }));
+
+  const newCustomers = new Map<
+    string,
+    { ref: FirebaseFirestore.DocumentReference; payload: Record<string, unknown> }
+  >();
+  const existingCustomerUpdates = new Map<
+    string,
+    { balance: number; lastActivityAt: string; lastItem: string; lastTxType: TransactionType }
+  >();
+  const txWrites: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown> }> =
+    [];
+  const updatedIds = new Set<string>();
+
+  for (const row of validatedRows) {
+    const now = nextMonotonicIso();
+    const delta = row.type === "credit" ? row.amount : -row.amount;
+    const lastItem = row.item || (row.type === "payment" ? "Paise wapas" : "Udhaar");
+    const matches = fuzzyMatchCustomers(row.name, customersPool);
+
+    let customerId: string;
+    let customerName: string;
+
+    if (matches.length > 0 && matches[0].score >= 88) {
+      const target = matches[0].customer;
+      target.balance += delta;
+      target.lastActivityAt = now;
+      target.lastItem = lastItem;
+      target.lastTxType = row.type;
+
+      const createdEntry = newCustomers.get(target.id);
+      if (createdEntry) {
+        createdEntry.payload.balance = target.balance;
+        createdEntry.payload.lastActivityAt = now;
+        createdEntry.payload.lastItem = lastItem;
+        createdEntry.payload.lastTxType = row.type;
+      } else {
+        existingCustomerUpdates.set(target.id, {
+          balance: target.balance,
+          lastActivityAt: now,
+          lastItem,
+          lastTxType: row.type,
+        });
+      }
+      customerId = target.id;
+      customerName = target.name;
+    } else {
+      const ref = customersCol(shopId).doc();
+      const normalized = normalizeNameForSearch(row.name);
+      const aliases = Array.from(new Set([row.name.toLowerCase(), normalized].filter(Boolean)));
+      const payload: Record<string, unknown> = {
+        name: row.name,
+        aliases,
+        balance: delta,
+        lastActivityAt: now,
+        lastItem,
+        lastTxType: row.type,
+        createdAt: now,
+      };
+      newCustomers.set(ref.id, { ref, payload });
+      customersPool.push(mapCustomer(ref.id, payload));
+      customerId = ref.id;
+      customerName = row.name;
+    }
+
+    const rawInput = `Photo import: ${row.name} ${row.type} ${row.amount}${row.item ? ` (${row.item})` : ""}`;
+    txWrites.push({
+      ref: transactionsCol(shopId).doc(),
+      data: {
+        customerId,
+        customerName,
+        type: row.type,
+        amount: row.amount,
+        ...(row.item ? { item: row.item } : {}),
+        ...(row.note ? { note: row.note } : {}),
+        source: "photo",
+        rawInput: rawInput.slice(0, 500),
+        createdAt: now,
+        undone: false,
+      },
+    });
+    updatedIds.add(customerId);
+  }
+
+  const batch = getAdminDb().batch();
+  for (const { ref, payload } of newCustomers.values()) {
+    batch.set(ref, payload);
+  }
+  for (const [id, upd] of existingCustomerUpdates.entries()) {
+    batch.update(customersCol(shopId).doc(id), upd);
+  }
+  for (const tx of txWrites) {
+    batch.set(tx.ref, tx.data);
+  }
+  batch.set(
+    shopRef(shopId),
+    {
+      ...(newCustomers.size > 0 ? { customerCount: FieldValue.increment(newCustomers.size) } : {}),
+      lastActiveAt: nextMonotonicIso(),
+    },
+    { merge: true }
+  );
+  await batch.commit();
+
+  return { importedCount: txWrites.length, updatedCustomerIds: Array.from(updatedIds) };
 }
