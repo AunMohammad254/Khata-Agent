@@ -145,7 +145,7 @@ gcloud run deploy khata-agent --project <PROJECT_ID> --region asia-south1 \
   --image asia-south1-docker.pkg.dev/<PROJECT_ID>/khata-agent/web:v1 \
   --allow-unauthenticated --port 8080 \
   --execution-environment gen2 --cpu 2 --memory 1Gi \
-  --cpu-boost --min-instances 1 --max-instances 20 \
+  --cpu-boost --min-instances 1 --max-instances 10 \
   --concurrency 25 --timeout 60s --no-cpu-throttling \
   --startup-probe "httpGet.path=/api/health,httpGet.port=8080,initialDelaySeconds=1,periodSeconds=2,timeoutSeconds=2,failureThreshold=15" \
   --update-env-vars "GOOGLE_CLOUD_PROJECT=<PROJECT_ID>,GOOGLE_CLOUD_LOCATION=global,GEMINI_MODEL=gemini-3.8-flash,KEEP_ALIVE_TIMEOUT=65000,NODE_OPTIONS=--max-old-space-size=768,AUDIT_RETENTION_DAYS=90,ADMIN_ALLOWLIST_EMAILS=<YOUR_EMAIL>"

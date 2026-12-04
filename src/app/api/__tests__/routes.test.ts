@@ -14,6 +14,8 @@ const { GET: getAdminOverview } = await import("../admin/overview/route.ts");
 const { GET: getAdminShops } = await import("../admin/shops/route.ts");
 const { PATCH: patchAdminShop } = await import("../admin/shops/[shopId]/route.ts");
 const { GET: getAdminAudit } = await import("../admin/audit/route.ts");
+const { GET: getHealth } = await import("../health/route.ts");
+const { POST: postVitals } = await import("../vitals/route.ts");
 const { clearAdminOverviewCache } = await import("@/lib/admin-service");
 const { invalidateShopStatusCache } = await import("@/lib/auth-server");
 
@@ -571,5 +573,49 @@ describe("Admin API routes & suspension enforcement", () => {
     assert.equal(auditRes.status, 200);
     const audit = await auditRes.json();
     assert.equal(audit.logs[0].action, "suspend_shop");
+  });
+});
+
+describe("Operational health & RUM Web Vitals endpoints", () => {
+  it("serves GET /api/health with 200 and no-store, and validates POST /api/vitals", async () => {
+    const healthRes = await getHealth();
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.headers.get("Cache-Control"), "no-store");
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.status, "ready");
+
+    const okVital = await postVitals(
+      new Request("http://localhost/api/vitals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "LCP",
+          value: 1420,
+          rating: "good",
+          path: "/",
+          effectiveType: "3g",
+        }),
+      })
+    );
+    assert.equal(okVital.status, 204);
+
+    const badMetric = await postVitals(
+      new Request("http://localhost/api/vitals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "UNKNOWN_METRIC", value: 100 }),
+      })
+    );
+    assert.equal(badMetric.status, 400);
+
+    const oversized = await postVitals(
+      new Request("http://localhost/api/vitals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "LCP", value: 100, path: "a".repeat(2200) }),
+      })
+    );
+    assert.equal(oversized.status, 413);
   });
 });
