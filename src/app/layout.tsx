@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
 import { AppPreferencesProvider } from "@/components/providers/app-preferences-provider";
 import { AuthProvider } from "@/components/providers/auth-provider";
+import { RuntimeTelemetryAndPwa } from "@/components/providers/runtime-telemetry-and-pwa";
 import "./globals.css";
 
 const jakarta = localFont({
@@ -73,6 +74,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: BOOT_PREFERENCES_SCRIPT }} />
       </head>
       <body className="min-h-dvh bg-background text-foreground antialiased selection:bg-emerald-500/30">
+        <RuntimeTelemetryAndPwa />
         <AppPreferencesProvider>
           <AuthProvider>{children}</AuthProvider>
         </AppPreferencesProvider>

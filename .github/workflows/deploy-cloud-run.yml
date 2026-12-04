@@ -69,7 +69,7 @@ jobs:
             --memory=1Gi
             --cpu-boost
             --min-instances=1
-            --max-instances=20
+            --max-instances=10
             --concurrency=25
             --timeout=60s
             --no-cpu-throttling

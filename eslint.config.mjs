@@ -18,6 +18,7 @@ const eslintConfig = [
       "playwright-report/**",
       "test-results/**",
       "graphify-out/**",
+      "scripts/load-test.k6.js",
       "next-env.d.ts",
     ],
   },
