@@ -17,13 +17,13 @@ import {
   findCustomer,
   getAllCustomers,
   getCustomerBalance,
-  listDues,
   recordPayment,
   undoLastTransaction,
 } from "./ledger-service";
 import type {
   AgentResponse,
   AiTokenUsage,
+  Customer,
   DisambiguationOption,
   ExecutedAction,
   ExtractedLedgerRow,
@@ -31,9 +31,14 @@ import type {
   ScriptLanguage,
   TransactionSource,
 } from "./types";
+import { fuzzyMatchCustomers } from "./validation";
 
 export const AGENT_MAX_OUTPUT_TOKENS = 320;
 export const PHOTO_OCR_MAX_OUTPUT_TOKENS = 2048;
+export const MAX_ROSTER_INJECTION_CUSTOMERS = 100;
+export const MAX_SESSION_TURNS_LOADED = 6;
+export const MAX_SESSION_TURN_CHARS = 300;
+export const SESSION_TTL_MS = 15 * 60 * 1000;
 
 const VERTEX_CLIENT_TIMEOUT_MS = 12_000;
 const AGENT_CALL_TIMEOUT_MS = 12_000;
@@ -73,14 +78,19 @@ function addUsageMetadata(
   acc.modelCalls += 1;
 }
 
-let cachedAi: GoogleGenAI | null = null;
+const cachedAiByLocation = new Map<string, GoogleGenAI>();
 
-export function getVertexAI(): GoogleGenAI {
-  if (cachedAi) return cachedAi;
+export function getVertexAI(locationOverride?: string): GoogleGenAI {
+  const location = (
+    locationOverride ||
+    process.env.GOOGLE_CLOUD_LOCATION ||
+    "global"
+  ).trim();
+  const existing = cachedAiByLocation.get(location);
+  if (existing) return existing;
   const project =
     process.env.GOOGLE_CLOUD_PROJECT || process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
-  const location = process.env.GOOGLE_CLOUD_LOCATION || "global";
-  cachedAi = new GoogleGenAI({
+  const client = new GoogleGenAI({
     vertexai: true,
     project,
     location,
@@ -88,7 +98,8 @@ export function getVertexAI(): GoogleGenAI {
       timeout: VERTEX_CLIENT_TIMEOUT_MS,
     },
   });
-  return cachedAi;
+  cachedAiByLocation.set(location, client);
+  return client;
 }
 
 export function getGeminiModel(): string {
@@ -214,6 +225,63 @@ async function generateContentWithRetry(
   throw lastError instanceof Error ? lastError : new Error("Vertex AI request failed.");
 }
 
+function isRegionFailoverError(err: unknown): boolean {
+  const status = getErrorStatusCode(err);
+  if (status === 429 || status === 503) return true;
+  if (err instanceof Error) {
+    return /\b(429|503|RESOURCE_EXHAUSTED|UNAVAILABLE)\b/i.test(err.message || "");
+  }
+  return false;
+}
+
+async function generateContentWithFailover(
+  params: {
+    primaryAi: GoogleGenAI;
+    primaryLocation: string;
+    allowFailover: boolean;
+    getFailoverClient?: (location: string) => GoogleGenAI;
+    model: string;
+    contents: Content[];
+    config: GenerateContentConfig;
+  },
+  opts: {
+    callTimeoutMs: number;
+    deadlineMs: number;
+    retry?: RetryConfig;
+  }
+): Promise<GenerateContentResponse> {
+  try {
+    return await generateContentWithRetry(
+      params.primaryAi,
+      { model: params.model, contents: params.contents, config: params.config },
+      opts
+    );
+  } catch (err) {
+    if (
+      params.allowFailover &&
+      params.primaryLocation !== "global" &&
+      isRegionFailoverError(err) &&
+      opts.deadlineMs - Date.now() > 1_000
+    ) {
+      console.warn(
+        `[munshi-agent] Primary region "${params.primaryLocation}" returned transient 429/503; failing over once to "global".`
+      );
+      const failoverAi = params.getFailoverClient
+        ? params.getFailoverClient("global")
+        : getVertexAI("global");
+      return generateContentWithRetry(
+        failoverAi,
+        { model: params.model, contents: params.contents, config: params.config },
+        {
+          ...opts,
+          retry: { ...opts.retry, maxAttempts: 1 },
+        }
+      );
+    }
+    throw err;
+  }
+}
+
 function hasCommittedMutation(didWriteOrCreate: boolean, actions: ExecutedAction[]): boolean {
   return didWriteOrCreate || actions.some((a) => MUTATING_TOOLS.has(a.tool));
 }
@@ -275,7 +343,7 @@ const FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: "find_customer",
     description:
-      "Fuzzy search customers in this shop by name or alias (handles Urdu/Roman Urdu and honorifics like bhai/baji). Always call this BEFORE recording credit, payment, balance lookup, or reminder.",
+      "Fuzzy search customers in this shop by name or alias (handles Urdu/Roman Urdu and honorifics like bhai/baji). Call this when no customer roster is provided, when >100 customers exist, or when a customer name is unclear or potentially ambiguous.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -385,7 +453,22 @@ const FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
   },
 ];
 
-function buildSystemInstruction(uiLanguage: ScriptLanguage, isAudio: boolean): string {
+function buildCompactCustomerRoster(customers: Customer[]): string | null {
+  if (customers.length === 0 || customers.length > MAX_ROSTER_INJECTION_CUSTOMERS) {
+    return null;
+  }
+  const lines = customers.map((c) => {
+    const aliases = c.aliases?.length ? `|${c.aliases.slice(0, 4).join(",")}` : "";
+    return `${c.id}|${c.name}|Rs ${c.balance}${aliases}`;
+  });
+  return `Shop Customers Roster (id|name|balance|aliases):\n${lines.join("\n")}`;
+}
+
+function buildSystemInstruction(
+  uiLanguage: ScriptLanguage,
+  isAudio: boolean,
+  hasInlineRoster: boolean
+): string {
   const scriptRule =
     uiLanguage === "urdu"
       ? "Write your final reply in simple, warm Urdu script (e.g. 'احمد بھائی کے 500 روپے ادھار لکھ دیے۔ اب کل 2,200 باقی ہیں۔')."
@@ -394,6 +477,15 @@ function buildSystemInstruction(uiLanguage: ScriptLanguage, isAudio: boolean): s
   const audioRule = isAudio
     ? "\n- Since the user sent voice audio, ALWAYS start your final response with one short first line formatted exactly as `[Heard: <short transcript of what they said>]`, then a newline, then your 1-2 sentence Munshi reply."
     : "";
+
+  const customerLookupRule = hasInlineRoster
+    ? `- A compact "Shop Customers Roster" (id|name|balance|aliases) is provided in this turn:
+  * If EXACTLY ONE customer in the roster clearly matches, directly use that customerId to call add_credit, record_payment, get_balance, or draft_reminder on Step 0 without calling find_customer first.
+  * If 2 or more customers could match (e.g. 2 customers named Ahmed), NEVER guess and DO NOT record yet — call find_customer or politely ask which one while stating each match's name and balance.
+  * If NO customer in the roster matches (or the name is unclear), call find_customer to verify; if ZERO matches are returned, DO NOT call create_customer immediately — ask the shopkeeper if they want to add a new customer with that name.`
+    : `- ALWAYS call find_customer first.
+  * If MULTIPLE matches are returned (e.g. 2 customers named Ahmed), DO NOT guess and DO NOT record yet. Politely ask which one while stating each match's name and balance.
+  * If ZERO matches are returned, DO NOT call create_customer immediately. Ask the shopkeeper if they want to add a new customer with that name.`;
 
   return `You are "Munshi", a warm, accurate bookkeeping assistant for a small Pakistani shop (kiryana / dukaan).
 The shopkeeper speaks Urdu, Roman Urdu, Punjabi, or mixed English.
@@ -404,14 +496,12 @@ Strict Rules:
 - "paise diye / jama karaye / wapas kiye / vasool hue" = record_payment.
 - "galti ho gayi / wapas karo / undo / mita do" = undo_last.
 - "kis kis se paise lene hain / sab se zyada kis ne dene hain / baqi list" = list_dues.
-- "reminder bhejo / WhatsApp message banao / yaad dihani" = find_customer then draft_reminder.
+- "reminder bhejo / WhatsApp message banao / yaad dihani" = draft_reminder (use roster customerId if unambiguous, otherwise find_customer first).
 - Understand Pakistani spoken numbers carefully:
   "pachas" = 50, "sau" = 100, "sawa sau" = 125, "dedh sau" = 150, "dhai sau" = 250, "paanch sau" = 500,
   "hazaar" = 1000, "sawa hazaar" = 1250, "dedh hazaar" = 1500, "dhai hazaar" = 2500, "saarhe teen hazaar" = 3500.
 - One sentence may contain MULTIPLE actions (e.g. "Ali ne 300 wapas diye aur 200 ka aata le gaya") — execute ALL of them in the same turn.
-- ALWAYS call find_customer first.
-  * If MULTIPLE matches are returned (e.g. 2 customers named Ahmed), DO NOT guess and DO NOT record yet. Politely ask which one while stating each match's name and balance.
-  * If ZERO matches are returned, DO NOT call create_customer immediately. Ask the shopkeeper if they want to add a new customer with that name.
+${customerLookupRule}
   * Only call create_customer once the user confirms in a follow-up (e.g. "haan bana do", "yes", "add karo"), and then immediately perform any pending credit/payment from the prior message.
 - NEVER invent or guess amounts. If amount is missing or unclear, politely ask for the amount.
 - NEVER do balance math yourself — always report the exact new balance returned by the tool.
@@ -433,14 +523,24 @@ async function loadSessionHistory(shopId: string, sessionId: string): Promise<St
       .doc(sessionId)
       .get();
     if (!snap.exists) return [];
-    const turns = snap.data()?.turns;
+    const data = snap.data();
+    const updatedAtMs =
+      typeof data?.updatedAt === "string" ? Date.parse(data.updatedAt) : Number.NaN;
+    if (Number.isFinite(updatedAtMs) && Date.now() - updatedAtMs > SESSION_TTL_MS) {
+      return [];
+    }
+    const turns = data?.turns;
     if (!Array.isArray(turns)) return [];
     return turns
       .filter(
         (t): t is StoredTurn =>
           (t?.role === "user" || t?.role === "model") && typeof t?.text === "string"
       )
-      .slice(-16);
+      .slice(-MAX_SESSION_TURNS_LOADED)
+      .map((t) => ({
+        role: t.role,
+        text: t.text.slice(0, MAX_SESSION_TURN_CHARS),
+      }));
   } catch {
     return [];
   }
@@ -458,7 +558,10 @@ async function saveSessionHistory(
       .collection("sessions")
       .doc(sessionId)
       .set({
-        turns: turns.slice(-20),
+        turns: turns.slice(-MAX_SESSION_TURNS_LOADED).map((t) => ({
+          role: t.role,
+          text: t.text.slice(0, MAX_SESSION_TURN_CHARS),
+        })),
         updatedAt: new Date().toISOString(),
       });
   } catch {
@@ -496,25 +599,51 @@ export async function runMunshiAgent(params: {
   text?: string;
   audio?: { base64: string; mimeType: string };
   aiClient?: GoogleGenAI;
+  fallbackAiClient?: GoogleGenAI;
   retryConfig?: RetryConfig;
 }): Promise<AgentResponse> {
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
     return runMockMunshiAgent(params);
   }
-  const ai = params.aiClient ?? getVertexAI();
+  if (!params.audio && !params.text?.trim()) {
+    throw new Error("Either audio or text input is required.");
+  }
+
+  const primaryLocation = (process.env.GOOGLE_CLOUD_LOCATION || "global").trim();
+  const ai = params.aiClient ?? getVertexAI(primaryLocation);
+  const allowFailover = params.aiClient
+    ? Boolean(params.fallbackAiClient)
+    : primaryLocation !== "global";
+  const getFailoverClient = params.fallbackAiClient
+    ? () => params.fallbackAiClient!
+    : undefined;
   const model = getGeminiModel();
   const thinkingConfig = buildThinkingConfig(model);
   const turnDeadlineMs = Date.now() + AGENT_TURN_DEADLINE_MS;
   const source: TransactionSource = params.audio ? "voice" : "text";
   const rawInputLabel = params.text?.trim() || "(voice command)";
 
-  const history = await loadSessionHistory(params.shopId, params.sessionId);
+  const [history, initialCustomers] = await Promise.all([
+    loadSessionHistory(params.shopId, params.sessionId),
+    getAllCustomers(params.shopId),
+  ]);
+  const shopCustomers: Customer[] = [...initialCustomers];
+  const upsertCachedCustomer = (customer: Customer) => {
+    const idx = shopCustomers.findIndex((c) => c.id === customer.id);
+    if (idx >= 0) shopCustomers[idx] = customer;
+    else shopCustomers.push(customer);
+  };
+
   const contents: Content[] = history.map((turn) => ({
     role: turn.role,
     parts: [{ text: turn.text }],
   }));
 
+  const rosterBlock = buildCompactCustomerRoster(shopCustomers);
   const userParts: Part[] = [];
+  if (rosterBlock) {
+    userParts.push({ text: rosterBlock });
+  }
   if (params.audio) {
     userParts.push({
       inlineData: {
@@ -529,30 +658,41 @@ export async function runMunshiAgent(params: {
     });
   } else if (params.text?.trim()) {
     userParts.push({ text: params.text.trim() });
-  } else {
-    throw new Error("Either audio or text input is required.");
   }
 
+  const userTurnIndex = contents.length;
   contents.push({ role: "user", parts: userParts });
 
   const executedActions: ExecutedAction[] = [];
   const latestBalances = new Map<string, number>();
+  const affectedCustomersMap = new Map<string, Customer>();
+  const summaryDelta = { balanceDelta: 0, todayVasooliDelta: 0, todayCreditDelta: 0 };
   let lastAmbiguousMatches: DisambiguationOption[] | undefined;
   let lastMissingCustomerName: string | undefined;
   let reminderResult: AgentResponse["reminder"];
   let didWriteOrCreate = false;
   let usedPartialCommitFallback = false;
+  let usedDeterministicWriteReply = false;
+  let audioStripped = false;
+  let capturedVoiceTranscript: string | undefined;
 
-  const systemInstruction = buildSystemInstruction(params.language, Boolean(params.audio));
+  const systemInstruction = buildSystemInstruction(
+    params.language,
+    Boolean(params.audio),
+    Boolean(rosterBlock)
+  );
   let finalText = "";
   const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
   for (let step = 0; step < 6; step++) {
     let res: GenerateContentResponse;
     try {
-      res = await generateContentWithRetry(
-        ai,
+      res = await generateContentWithFailover(
         {
+          primaryAi: ai,
+          primaryLocation,
+          allowFailover,
+          getFailoverClient,
           model,
           contents,
           config: {
@@ -589,12 +729,40 @@ export async function runMunshiAgent(params: {
       break;
     }
 
+    if (params.audio && res.text && !capturedVoiceTranscript) {
+      const heardMatch = res.text.trim().match(/^\[Heard:\s*([^\]]+)\]/i);
+      if (heardMatch) {
+        capturedVoiceTranscript = heardMatch[1].trim();
+      }
+    }
+
+    // 1x audio upload max: replace raw inlineData audio blob before Step 1+
+    if (params.audio && !audioStripped) {
+      const userTurn = contents[userTurnIndex];
+      if (userTurn?.parts) {
+        userTurn.parts = userTurn.parts.map((part) =>
+          "inlineData" in part && part.inlineData
+            ? {
+                text: capturedVoiceTranscript
+                  ? `[Voice command transcribed in Step 0: ${capturedVoiceTranscript}]`
+                  : "[Voice command already transcribed in Step 0]",
+              }
+            : part
+        );
+      }
+      audioStripped = true;
+    }
+
     const modelContent = res.candidates?.[0]?.content;
     if (modelContent) {
       contents.push(modelContent);
     }
 
     const toolResponseParts: Part[] = [];
+    let turnHadError = false;
+    let turnWriteCount = 0;
+    let turnNeedsLlmSynthesis = false;
+    let turnHadUnresolvedLookup = false;
 
     // Execute calls sequentially within the turn so create_customer -> add_credit ordering stays deterministic
     for (const call of calls) {
@@ -606,12 +774,20 @@ export async function runMunshiAgent(params: {
         switch (name) {
           case "find_customer": {
             const q = String(args.name || "");
-            const matches = await findCustomer(params.shopId, q);
+            const matches = fuzzyMatchCustomers(q, shopCustomers).map((m) => ({
+              customerId: m.customer.id,
+              name: m.customer.name,
+              balance: m.customer.balance,
+              phone: m.customer.phone,
+              lastItem: m.customer.lastItem,
+              score: m.score,
+            }));
             if (matches.length >= 2) {
               // Only treat as ambiguous if top match isn't an overwhelming exact match over #2
               const top = matches[0];
               const second = matches[1];
               if (top.score - second.score < 12) {
+                turnHadUnresolvedLookup = true;
                 lastAmbiguousMatches = matches.slice(0, 4).map((m) => ({
                   customerId: m.customerId,
                   name: m.name,
@@ -621,6 +797,7 @@ export async function runMunshiAgent(params: {
                 }));
               }
             } else if (matches.length === 0 && q.trim()) {
+              turnHadUnresolvedLookup = true;
               lastMissingCustomerName = q.trim();
             }
             responsePayload = { matches };
@@ -634,6 +811,9 @@ export async function runMunshiAgent(params: {
               args.phone ? String(args.phone) : undefined
             );
             didWriteOrCreate = true;
+            turnWriteCount++;
+            upsertCachedCustomer(created);
+            affectedCustomersMap.set(created.id, created);
             executedActions.push({
               tool: "create_customer",
               summary: `New: ${created.name}`,
@@ -651,10 +831,15 @@ export async function runMunshiAgent(params: {
               item: args.item ? String(args.item) : undefined,
               note: args.note ? String(args.note) : undefined,
               source,
-              rawInput: rawInputLabel,
+              rawInput: capturedVoiceTranscript || rawInputLabel,
             });
             didWriteOrCreate = true;
+            turnWriteCount++;
             latestBalances.set(result.customer.id, result.customer.balance);
+            upsertCachedCustomer(result.customer);
+            affectedCustomersMap.set(result.customer.id, result.customer);
+            summaryDelta.balanceDelta += result.transaction.amount;
+            summaryDelta.todayCreditDelta += result.transaction.amount;
             executedActions.push({
               tool: "add_credit",
               summary: `+Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name}${result.transaction.item ? ` (${result.transaction.item})` : ""}`,
@@ -680,10 +865,15 @@ export async function runMunshiAgent(params: {
               amount: args.amount,
               note: args.note ? String(args.note) : undefined,
               source,
-              rawInput: rawInputLabel,
+              rawInput: capturedVoiceTranscript || rawInputLabel,
             });
             didWriteOrCreate = true;
+            turnWriteCount++;
             latestBalances.set(result.customer.id, result.customer.balance);
+            upsertCachedCustomer(result.customer);
+            affectedCustomersMap.set(result.customer.id, result.customer);
+            summaryDelta.balanceDelta -= result.transaction.amount;
+            summaryDelta.todayVasooliDelta += result.transaction.amount;
             executedActions.push({
               tool: "record_payment",
               summary: `-Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name} (Wapas)`,
@@ -702,6 +892,7 @@ export async function runMunshiAgent(params: {
           }
 
           case "get_balance": {
+            turnNeedsLlmSynthesis = true;
             const bal = await getCustomerBalance(params.shopId, String(args.customerId || ""));
             executedActions.push({
               tool: "get_balance",
@@ -715,11 +906,30 @@ export async function runMunshiAgent(params: {
           }
 
           case "list_dues": {
-            const dues = await listDues(params.shopId, {
-              minAmount: typeof args.minAmount === "number" ? args.minAmount : undefined,
-              limit: typeof args.limit === "number" ? args.limit : undefined,
-              sortBy: args.sortBy === "oldest" ? "oldest" : "amount",
-            });
+            turnNeedsLlmSynthesis = true;
+            const minAmount =
+              typeof args.minAmount === "number" && args.minAmount > 0 ? args.minAmount : 1;
+            const limit =
+              typeof args.limit === "number" && args.limit > 0 ? Math.min(args.limit, 50) : 20;
+            const sortBy = args.sortBy === "oldest" ? "oldest" : "amount";
+            const owing = shopCustomers.filter((c) => c.balance >= minAmount);
+            if (sortBy === "oldest") {
+              owing.sort((a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt));
+            } else {
+              owing.sort((a, b) => b.balance - a.balance);
+            }
+            const totalBaqi = owing.reduce((sum, c) => sum + c.balance, 0);
+            const dues = {
+              totalBaqi,
+              count: owing.length,
+              customers: owing.slice(0, limit).map((c) => ({
+                customerId: c.id,
+                name: c.name,
+                balance: c.balance,
+                phone: c.phone,
+                lastActivityAt: c.lastActivityAt,
+              })),
+            };
             executedActions.push({
               tool: "list_dues",
               summary: `${dues.count} gahak · Rs ${dues.totalBaqi.toLocaleString("en-PK")}`,
@@ -733,7 +943,30 @@ export async function runMunshiAgent(params: {
             const undone = await undoLastTransaction(params.shopId);
             if (undone.undone) {
               didWriteOrCreate = true;
+              turnWriteCount++;
               latestBalances.set(undone.customerId, undone.newBalance);
+              const nowIso = new Date().toISOString();
+              const existingCust = shopCustomers.find((c) => c.id === undone.customerId);
+              const updatedCust: Customer = existingCust
+                ? { ...existingCust, balance: undone.newBalance, lastActivityAt: nowIso }
+                : {
+                    id: undone.customerId,
+                    name: undone.customerName,
+                    aliases: [],
+                    balance: undone.newBalance,
+                    lastActivityAt: nowIso,
+                    createdAt: nowIso,
+                  };
+              upsertCachedCustomer(updatedCust);
+              affectedCustomersMap.set(updatedCust.id, updatedCust);
+              const reverseDelta =
+                undone.reversedType === "credit" ? -undone.amount : undone.amount;
+              summaryDelta.balanceDelta += reverseDelta;
+              if (undone.reversedType === "credit") {
+                summaryDelta.todayCreditDelta -= undone.amount;
+              } else {
+                summaryDelta.todayVasooliDelta -= undone.amount;
+              }
               executedActions.push({
                 tool: "undo_last",
                 summary: `Undo: Rs ${undone.amount.toLocaleString("en-PK")} ${undone.customerName}`,
@@ -741,12 +974,15 @@ export async function runMunshiAgent(params: {
                 customerName: undone.customerName,
                 amount: undone.amount,
               });
+            } else {
+              turnNeedsLlmSynthesis = true;
             }
             responsePayload = undone;
             break;
           }
 
           case "draft_reminder": {
+            turnNeedsLlmSynthesis = true;
             const tone: ReminderTone = args.tone === "firm" ? "firm" : "polite";
             const draft = await draftReminder(params.shopId, String(args.customerId || ""), tone);
             reminderResult = {
@@ -772,9 +1008,11 @@ export async function runMunshiAgent(params: {
           }
 
           default:
+            turnHadError = true;
             responsePayload = { error: `Unknown tool: ${name}` };
         }
       } catch (err) {
+        turnHadError = true;
         responsePayload = {
           error: err instanceof Error ? err.message : "Tool execution failed",
         };
@@ -788,14 +1026,20 @@ export async function runMunshiAgent(params: {
       });
     }
 
+    if (!turnHadError && turnWriteCount > 0 && !turnNeedsLlmSynthesis && !turnHadUnresolvedLookup) {
+      usedDeterministicWriteReply = true;
+      finalText = "";
+      break;
+    }
+
     contents.push({ role: "user", parts: toolResponseParts });
   }
 
   const parsed = parseTranscriptAndReply(finalText);
-  const transcript = parsed.transcript || params.text?.trim();
+  const transcript = parsed.transcript || capturedVoiceTranscript || params.text?.trim();
   const committed = hasCommittedMutation(didWriteOrCreate, executedActions);
   const deterministicFallback =
-    usedPartialCommitFallback || (!parsed.reply && committed)
+    usedDeterministicWriteReply || usedPartialCommitFallback || (!parsed.reply && committed)
       ? buildDeterministicConfirmation(executedActions, latestBalances)
       : null;
 
@@ -815,7 +1059,8 @@ export async function runMunshiAgent(params: {
   ];
   scheduleSessionSave(params.shopId, params.sessionId, nextTurns);
 
-  const updatedCustomers = didWriteOrCreate ? await getAllCustomers(params.shopId) : undefined;
+  const affectedCustomers =
+    affectedCustomersMap.size > 0 ? Array.from(affectedCustomersMap.values()) : undefined;
 
   return {
     sessionId: params.sessionId,
@@ -841,7 +1086,8 @@ export async function runMunshiAgent(params: {
           }
         : undefined,
     reminder: reminderResult,
-    updatedCustomers,
+    affectedCustomers,
+    summaryDelta: didWriteOrCreate ? summaryDelta : undefined,
     usage,
   };
 }
@@ -851,6 +1097,7 @@ export async function extractLedgerFromImage(params: {
   mimeType: string;
   language: ScriptLanguage;
   aiClient?: GoogleGenAI;
+  fallbackAiClient?: GoogleGenAI;
   retryConfig?: RetryConfig;
 }): Promise<{ rows: ExtractedLedgerRow[]; reply: string; usage: AiTokenUsage }> {
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
@@ -866,15 +1113,25 @@ export async function extractLedgerFromImage(params: {
       usage: { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 },
     };
   }
-  const ai = params.aiClient ?? getVertexAI();
+  const primaryLocation = (process.env.GOOGLE_CLOUD_LOCATION || "global").trim();
+  const ai = params.aiClient ?? getVertexAI(primaryLocation);
+  const allowFailover = params.aiClient
+    ? Boolean(params.fallbackAiClient)
+    : primaryLocation !== "global";
+  const getFailoverClient = params.fallbackAiClient
+    ? () => params.fallbackAiClient!
+    : undefined;
   const model = getGeminiModel();
   const thinkingConfig = buildThinkingConfig(model);
   const turnDeadlineMs = Date.now() + VISION_TURN_DEADLINE_MS;
   const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
-  const res = await generateContentWithRetry(
-    ai,
+  const res = await generateContentWithFailover(
     {
+      primaryAi: ai,
+      primaryLocation,
+      allowFailover,
+      getFailoverClient,
       model,
       contents: [
         {

@@ -9,6 +9,7 @@ const { GET: getCustomers } = await import("../customers/route.ts");
 const { GET: getCustomerById, PATCH: patchCustomerById } = await import("../customers/[id]/route.ts");
 const { POST: postDemoSeed } = await import("../demo/seed/route.ts");
 const { POST: postLedgerImport } = await import("../ledger/import/route.ts");
+const { POST: postUndoTransaction } = await import("../transactions/undo/route.ts");
 const { GET: getAdminOverview } = await import("../admin/overview/route.ts");
 const { GET: getAdminShops } = await import("../admin/shops/route.ts");
 const { PATCH: patchAdminShop } = await import("../admin/shops/[shopId]/route.ts");
@@ -211,7 +212,7 @@ describe("Shop & Agent API routes", () => {
       new Request("http://localhost/api/agent", {
         method: "POST",
         headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
-        body: JSON.stringify({ text: "a".repeat(1001) }),
+        body: JSON.stringify({ text: "a".repeat(1501) }),
       })
     );
     assert.equal(tooLong.status, 400);
@@ -279,6 +280,181 @@ describe("Shop & Agent API routes", () => {
     );
     const audit = await auditRes.json();
     assert.equal(audit.logs[0].errorCode, "RATE_LIMITED");
+  });
+
+  it("handles POST /api/transactions/undo (401, successful undo with delta & Server-Timing, empty undo)", async () => {
+    // 401 when unauthenticated
+    const unauth = await postUndoTransaction(
+      new Request("http://localhost/api/transactions/undo", { method: "POST" })
+    );
+    assert.equal(unauth.status, 401);
+
+    // Empty shop -> undone: false
+    const emptyUndo = await postUndoTransaction(
+      new Request("http://localhost/api/transactions/undo", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ language: "urdu" }),
+      })
+    );
+    assert.equal(emptyUndo.status, 200);
+    assert.ok(emptyUndo.headers.get("Server-Timing")?.includes("auth;dur="));
+    assert.ok(emptyUndo.headers.get("Server-Timing")?.includes("db;dur="));
+    assert.ok(emptyUndo.headers.get("Server-Timing")?.includes("total;dur="));
+    const emptyBody = await emptyUndo.json();
+    assert.equal(emptyBody.ok, true);
+    assert.equal(emptyBody.undone, false);
+    assert.equal(emptyBody.reply, emptyBody.replyUrdu);
+
+    // Seed shop and record a Rs 500 credit via agent, then undo deterministically
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+    const addRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "Ahmed Doodh Wala ne 500 ka doodh liya", language: "roman" }),
+      })
+    );
+    assert.equal(addRes.status, 200);
+
+    const undoRes = await postUndoTransaction(
+      new Request("http://localhost/api/transactions/undo", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ language: "roman" }),
+      })
+    );
+    assert.equal(undoRes.status, 200);
+    const timing = undoRes.headers.get("Server-Timing") || "";
+    assert.ok(timing.includes("auth;dur=") && timing.includes("db;dur=") && timing.includes("total;dur="));
+    const undoBody = await undoRes.json();
+    assert.equal(undoBody.ok, true);
+    assert.equal(undoBody.undone, true);
+    assert.equal(undoBody.action.tool, "undo_last");
+    assert.equal(undoBody.action.amount, 500);
+    assert.equal(undoBody.customer.name, "Ahmed Doodh Wala");
+    assert.equal(undoBody.customer.balance, 1700);
+    assert.equal(undoBody.summaryDelta.balanceDelta, -500);
+    assert.equal(undoBody.summaryDelta.todayCreditDelta, -500);
+    assert.equal(undoBody.summaryDelta.todayVasooliDelta, 0);
+    assert.ok(undoBody.replyUrdu.includes("500"));
+    assert.ok(undoBody.replyRoman.includes("500"));
+  });
+
+  it("enforces Content-Length 413 pre-check, MIME allowlist 400, codec-suffixed MIME, and Server-Timing on /api/agent", async () => {
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+
+    // Oversized JSON Content-Length (> 16KB) -> 413 before buffering/parsing body
+    const jsonWithBigHeader = {
+      headers: {
+        get(name: string) {
+          const k = name.toLowerCase();
+          if (k === "authorization") return "Bearer shop-token-a";
+          if (k === "content-type") return "application/json";
+          if (k === "content-length") return String(20 * 1024);
+          return null;
+        },
+      },
+      text() {
+        throw new Error("Should not buffer body when Content-Length exceeds limit");
+      },
+      json() {
+        throw new Error("Should not parse JSON when Content-Length exceeds limit");
+      },
+    } as unknown as Request;
+    const tooBigJson = await postAgent(jsonWithBigHeader);
+    assert.equal(tooBigJson.status, 413);
+    assert.ok(tooBigJson.headers.get("Server-Timing")?.includes("total;dur="));
+
+    // Oversized JSON payload even without Content-Length header (> 16KB) -> 413
+    const tooBigJsonBody = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", { "content-type": "application/json" }),
+        body: JSON.stringify({ text: "x".repeat(17 * 1024) }),
+      })
+    );
+    assert.equal(tooBigJsonBody.status, 413);
+
+    // Oversized multipart Content-Length (> 3MB) -> 413 before buffering formData()
+    const multipartWithBigHeader = {
+      headers: {
+        get(name: string) {
+          const k = name.toLowerCase();
+          if (k === "authorization") return "Bearer shop-token-a";
+          if (k === "content-type") return "multipart/form-data; boundary=----test";
+          if (k === "content-length") return String(4 * 1024 * 1024);
+          return null;
+        },
+      },
+      formData() {
+        throw new Error("Should not buffer formData when Content-Length exceeds limit");
+      },
+    } as unknown as Request;
+    const tooBigMultipart = await postAgent(multipartWithBigHeader);
+    assert.equal(tooBigMultipart.status, 413);
+
+    // Invalid audio MIME -> 400
+    const badAudioForm = new FormData();
+    badAudioForm.append(
+      "audio",
+      new File([new Uint8Array([1, 2, 3])], "clip.pdf", { type: "application/pdf" })
+    );
+    const badAudioRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+        body: badAudioForm,
+      })
+    );
+    assert.equal(badAudioRes.status, 400);
+
+    // Invalid image MIME -> 400
+    const badImgForm = new FormData();
+    badImgForm.append(
+      "image",
+      new File([new Uint8Array([1, 2, 3])], "note.svg", { type: "image/svg+xml" })
+    );
+    const badImgRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+        body: badImgForm,
+      })
+    );
+    assert.equal(badImgRes.status, 400);
+
+    // Valid codec-suffixed audio MIME ("audio/webm;codecs=opus") -> 200 + Server-Timing
+    const opusForm = new FormData();
+    opusForm.append(
+      "audio",
+      new File([new Uint8Array([1, 2, 3, 4])], "voice.webm", { type: "audio/webm;codecs=opus" })
+    );
+    opusForm.append("text", "Ahmed Doodh Wala ne 500 ka doodh liya");
+    const opusRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+        body: opusForm,
+      })
+    );
+    assert.equal(opusRes.status, 200);
+    const agentTiming = opusRes.headers.get("Server-Timing") || "";
+    assert.ok(
+      agentTiming.includes("auth;dur=") &&
+        agentTiming.includes("ai;dur=") &&
+        agentTiming.includes("total;dur=")
+    );
   });
 });
 

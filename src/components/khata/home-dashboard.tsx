@@ -27,11 +27,52 @@ import { BrandMark } from "@/components/ui/brand-mark";
 import { MorphingDynamicIsland, type IslandState } from "@/components/ui/morphing-dynamic-island";
 import { NumberTicker } from "@/components/ui/number-ticker";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
-import type { AgentResponse, Customer, CustomerListResponse, ScriptLanguage } from "@/lib/types";
+import type {
+  AgentResponse,
+  Customer,
+  CustomerListResponse,
+  ScriptLanguage,
+  UndoTransactionResponse,
+} from "@/lib/types";
 import { formatPKR, formatRelativeTime } from "@/lib/utils";
 import { buildReminderMessages, buildWhatsAppLink } from "@/lib/validation";
 
 type SortMode = "amount" | "oldest" | "all";
+
+const MAX_RECORDING_SECONDS = 30;
+const VOICE_AUDIO_BPS = 20_000;
+
+function applySummaryPatch(
+  prev: CustomerListResponse,
+  affectedCustomers?: Customer[],
+  summaryDelta?: { balanceDelta: number; todayVasooliDelta: number; todayCreditDelta: number }
+): CustomerListResponse {
+  let nextCustomers = prev.customers;
+  if (affectedCustomers && affectedCustomers.length > 0) {
+    const byId = new Map<string, Customer>();
+    for (const c of prev.customers) byId.set(c.id, c);
+    for (const updated of affectedCustomers) byId.set(updated.id, updated);
+    nextCustomers = Array.from(byId.values());
+  }
+
+  const totalBaqi =
+    affectedCustomers && affectedCustomers.length > 0
+      ? nextCustomers.reduce((sum, c) => sum + (c.balance > 0 ? c.balance : 0), 0)
+      : Math.max(0, prev.totalBaqi + (summaryDelta?.balanceDelta ?? 0));
+  const owedCount =
+    affectedCustomers && affectedCustomers.length > 0
+      ? nextCustomers.filter((c) => c.balance > 0).length
+      : prev.owedCount;
+
+  return {
+    ...prev,
+    customers: nextCustomers,
+    totalBaqi,
+    owedCount,
+    todayVasooli: Math.max(0, prev.todayVasooli + (summaryDelta?.todayVasooliDelta ?? 0)),
+    todayCredit: Math.max(0, prev.todayCredit + (summaryDelta?.todayCreditDelta ?? 0)),
+  };
+}
 
 interface CustomerRowProps {
   customer: Customer;
@@ -165,6 +206,7 @@ export function HomeDashboard() {
   // Voice + Agent state
   const sessionIdRef = React.useRef<string>(`sess-${Date.now()}`);
   const cooldownUntilRef = React.useRef<number>(0);
+  const isThinkingRef = React.useRef(false);
   const [orbMode, setOrbMode] = React.useState<VoiceOrbMode>("idle");
   const [recordingStartedAt, setRecordingStartedAt] = React.useState<number | null>(null);
   const [lastResponse, setLastResponse] = React.useState<AgentResponse | null>(null);
@@ -176,6 +218,9 @@ export function HomeDashboard() {
   const streamRef = React.useRef<MediaStream | null>(null);
   const chunksRef = React.useRef<Blob[]>([]);
   const cancelledRef = React.useRef(false);
+  const startingRecordingRef = React.useRef(false);
+  const recordingCancelledBeforeReadyRef = React.useRef(false);
+  const maxDurationTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioContextRef = React.useRef<AudioContext | null>(null);
   const analyserRafRef = React.useRef<number>(0);
   const audioLevelRef = React.useRef<number>(0);
@@ -205,6 +250,10 @@ export function HomeDashboard() {
   }, [loadCustomers]);
 
   const cleanupAudioHardware = React.useCallback(() => {
+    if (maxDurationTimerRef.current) {
+      clearTimeout(maxDurationTimerRef.current);
+      maxDurationTimerRef.current = null;
+    }
     if (analyserRafRef.current) {
       cancelAnimationFrame(analyserRafRef.current);
       analyserRafRef.current = 0;
@@ -227,6 +276,8 @@ export function HomeDashboard() {
 
   const dispatchAgentPayload = React.useCallback(
     async (payload: { text?: string; audioBlob?: Blob; mimeType?: string }) => {
+      if (isThinkingRef.current) return;
+
       const remainingSec = Math.ceil((cooldownUntilRef.current - Date.now()) / 1000);
       if (remainingSec > 0) {
         setAgentError(copy.rateLimited(remainingSec));
@@ -235,6 +286,7 @@ export function HomeDashboard() {
         return;
       }
 
+      isThinkingRef.current = true;
       setAgentError(null);
       setOrbMode("thinking");
       setVoiceStageOpen(true);
@@ -273,35 +325,80 @@ export function HomeDashboard() {
         }
 
         setLastResponse(data);
-        setOrbMode("speaking");
+        setOrbMode("idle");
         if (data.reply) {
           speakText(data.reply);
         }
-        // Refresh full summary so Kul Baqi & Aaj Vasooli stay authoritative
-        await loadCustomers();
+
+        const hasMutatingAction = (data.actions ?? []).some(
+          (a) =>
+            a.tool === "add_credit" ||
+            a.tool === "record_payment" ||
+            a.tool === "create_customer" ||
+            a.tool === "undo_last"
+        );
+        if (data.affectedCustomers && data.affectedCustomers.length > 0) {
+          setSummary((prev) => applySummaryPatch(prev, data.affectedCustomers, data.summaryDelta));
+        } else if (hasMutatingAction) {
+          await loadCustomers();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Agent request failed.";
         setAgentError(msg);
         setOrbMode("idle");
+      } finally {
+        isThinkingRef.current = false;
       }
     },
     [authedFetch, copy, language, loadCustomers, speakText]
   );
 
+  const stopAndSendRecording = React.useCallback(() => {
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      cancelledRef.current = false;
+      rec.stop();
+    } else if (startingRecordingRef.current) {
+      // User released hold before getUserMedia resolved; abort cleanly on resolution
+      recordingCancelledBeforeReadyRef.current = true;
+      cancelledRef.current = true;
+    }
+  }, []);
+
   const startVoiceRecording = React.useCallback(async () => {
     stopSpeaking();
     setAgentError(null);
     cancelledRef.current = false;
+    recordingCancelledBeforeReadyRef.current = false;
+    startingRecordingRef.current = true;
     setVoiceStageOpen(true);
 
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      startingRecordingRef.current = false;
       setAgentError("Microphone is not supported in this browser. Try Keyboard mode.");
       setOrbMode("idle");
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          sampleRate: 16000,
+          noiseSuppression: true,
+          echoCancellation: true,
+        },
+      });
+      startingRecordingRef.current = false;
+
+      if (recordingCancelledBeforeReadyRef.current || cancelledRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        cleanupAudioHardware();
+        setRecordingStartedAt(null);
+        setOrbMode("idle");
+        return;
+      }
+
       streamRef.current = stream;
 
       // Live Web Audio amplitude feed for 60fps VoiceOrb response
@@ -339,9 +436,14 @@ export function HomeDashboard() {
       const mimeType =
         preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || "";
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const recorderOptions: MediaRecorderOptions = { audioBitsPerSecond: VOICE_AUDIO_BPS };
+      if (mimeType) recorderOptions.mimeType = mimeType;
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, recorderOptions);
+      } catch {
+        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      }
 
       chunksRef.current = [];
       recorder.ondataavailable = (ev) => {
@@ -366,7 +468,11 @@ export function HomeDashboard() {
       recorder.start();
       setOrbMode("listening");
       setRecordingStartedAt(Date.now());
+      maxDurationTimerRef.current = setTimeout(() => {
+        stopAndSendRecording();
+      }, MAX_RECORDING_SECONDS * 1000);
     } catch {
+      startingRecordingRef.current = false;
       cleanupAudioHardware();
       setRecordingStartedAt(null);
       setOrbMode("idle");
@@ -376,18 +482,13 @@ export function HomeDashboard() {
           : "Mic permission denied. Please allow microphone access or use Keyboard mode."
       );
     }
-  }, [cleanupAudioHardware, dispatchAgentPayload, language, stopSpeaking]);
-
-  const stopAndSendRecording = React.useCallback(() => {
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== "inactive") {
-      cancelledRef.current = false;
-      rec.stop();
-    }
-  }, []);
+  }, [cleanupAudioHardware, dispatchAgentPayload, language, stopAndSendRecording, stopSpeaking]);
 
   const cancelRecording = React.useCallback(() => {
     cancelledRef.current = true;
+    if (startingRecordingRef.current) {
+      recordingCancelledBeforeReadyRef.current = true;
+    }
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== "inactive") {
       rec.stop();
@@ -406,9 +507,51 @@ export function HomeDashboard() {
     [dispatchAgentPayload]
   );
 
-  const handleUndoLast = React.useCallback(() => {
-    void dispatchAgentPayload({ text: "Galti ho gayi, aakhri entry undo wapas karo" });
-  }, [dispatchAgentPayload]);
+  const handleUndoLast = React.useCallback(async () => {
+    if (isThinkingRef.current) return;
+    isThinkingRef.current = true;
+    setAgentError(null);
+    setOrbMode("thinking");
+    try {
+      const res = await authedFetch("/api/transactions/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language }),
+      });
+      const data = (await res.json()) as UndoTransactionResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || "Could not undo last transaction.");
+      }
+
+      const replyText =
+        language === "urdu" ? data.replyUrdu || data.reply : data.replyRoman || data.reply;
+
+      if (data.customer) {
+        setSummary((prev) => applySummaryPatch(prev, [data.customer!], data.summaryDelta));
+      } else if (data.undone) {
+        await loadCustomers();
+      }
+
+      setLastResponse({
+        sessionId: sessionIdRef.current,
+        reply: replyText,
+        replyUrdu: data.replyUrdu,
+        replyRoman: data.replyRoman,
+        actions: data.action ? [data.action] : [],
+      });
+      if (replyText) {
+        speakText(replyText);
+      }
+      showToast(replyText);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Undo failed.";
+      setAgentError(msg);
+      showToast(msg);
+    } finally {
+      isThinkingRef.current = false;
+      setOrbMode("idle");
+    }
+  }, [authedFetch, language, loadCustomers, showToast, speakText]);
 
   const handleSeedDemo = async () => {
     setSeeding(true);

@@ -14,26 +14,84 @@ import type { ScriptLanguage } from "@/lib/types";
 
 export const runtime = "nodejs";
 
-const MAX_TEXT_LENGTH = 1000;
-const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
+const MAX_TEXT_LENGTH = 1500;
+const MAX_MULTIPART_BYTES = 3 * 1024 * 1024;
+const MAX_JSON_BYTES = 16 * 1024;
+const MAX_AUDIO_BYTES = 1_500_000;
+const MAX_IMAGE_BYTES = 2_500_000;
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  "audio/webm",
+  "audio/ogg",
+  "audio/mp4",
+  "audio/mpeg",
+  "audio/wav",
+  "audio/aac",
+  "audio/x-m4a",
+  "audio/mp3",
+]);
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+]);
+
+function normalizeMimeType(raw?: string): string {
+  return (raw || "").split(";")[0].trim().toLowerCase();
+}
+
+function formatServerTiming(authMs: number, aiMs: number, totalMs: number): string {
+  return `auth;dur=${Math.max(0, Math.round(authMs))}, ai;dur=${Math.max(0, Math.round(aiMs))}, total;dur=${Math.max(0, Math.round(totalMs))}`;
+}
 
 export async function POST(request: Request) {
   const startedAt = Date.now();
+  let authMs = 0;
+  let aiMs = 0;
   let shopId = "";
   let source: "voice" | "text" | "photo" = "text";
   let language: ScriptLanguage = "roman";
 
   try {
-    const auth = await requireShopAuth(request);
-    shopId = auth.shopId;
     const contentType = request.headers.get("content-type") || "";
+    const isMultipart = contentType.includes("multipart/form-data");
+
+    const rawContentLength = request.headers.get("content-length");
+    if (rawContentLength !== null) {
+      const contentLength = Number(rawContentLength);
+      const maxBodyBytes = isMultipart ? MAX_MULTIPART_BYTES : MAX_JSON_BYTES;
+      if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
+        return NextResponse.json(
+          {
+            error: isMultipart
+              ? "Upload payload is too large (max 3MB)."
+              : "Request body is too large (max 16KB).",
+          },
+          {
+            status: 413,
+            headers: { "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt) },
+          }
+        );
+      }
+    }
+
+    const authStart = Date.now();
+    const auth = await requireShopAuth(request);
+    authMs = Date.now() - authStart;
+    shopId = auth.shopId;
 
     let sessionId = "default";
     let text: string | undefined;
     let audioFile: File | undefined;
+    let audioMimeType = "audio/webm";
     let imageFile: File | undefined;
+    let imageMimeType = "image/jpeg";
 
-    if (contentType.includes("multipart/form-data")) {
+    if (isMultipart) {
       const form = await request.formData();
       sessionId = String(form.get("sessionId") || "default").slice(0, 64);
       language = form.get("language") === "urdu" ? "urdu" : "roman";
@@ -45,23 +103,77 @@ export async function POST(request: Request) {
 
       const rawAudio = form.get("audio");
       if (rawAudio instanceof File && rawAudio.size > 0) {
-        if (rawAudio.size > MAX_MEDIA_BYTES) {
-          return NextResponse.json({ error: "Audio clip is too large (max 10MB)." }, { status: 400 });
+        if (rawAudio.size > MAX_AUDIO_BYTES) {
+          return NextResponse.json(
+            { error: "Audio clip is too large (max 1.5MB)." },
+            {
+              status: 413,
+              headers: {
+                "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt),
+              },
+            }
+          );
         }
+        const normalizedAudioMime = normalizeMimeType(rawAudio.type);
+        if (normalizedAudioMime && !ALLOWED_AUDIO_MIMES.has(normalizedAudioMime)) {
+          return NextResponse.json(
+            { error: `Unsupported audio format: ${normalizedAudioMime}` },
+            {
+              status: 400,
+              headers: {
+                "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt),
+              },
+            }
+          );
+        }
+        audioMimeType = normalizedAudioMime || "audio/webm";
         audioFile = rawAudio;
         source = "voice";
       }
 
       const rawImage = form.get("image");
       if (rawImage instanceof File && rawImage.size > 0) {
-        if (rawImage.size > MAX_MEDIA_BYTES) {
-          return NextResponse.json({ error: "Image is too large (max 10MB)." }, { status: 400 });
+        if (rawImage.size > MAX_IMAGE_BYTES) {
+          return NextResponse.json(
+            { error: "Image is too large (max 2.5MB)." },
+            {
+              status: 413,
+              headers: {
+                "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt),
+              },
+            }
+          );
         }
+        const normalizedImageMime = normalizeMimeType(rawImage.type);
+        if (normalizedImageMime && !ALLOWED_IMAGE_MIMES.has(normalizedImageMime)) {
+          return NextResponse.json(
+            { error: `Unsupported image format: ${normalizedImageMime}` },
+            {
+              status: 400,
+              headers: {
+                "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt),
+              },
+            }
+          );
+        }
+        imageMimeType = normalizedImageMime || "image/jpeg";
         imageFile = rawImage;
         source = "photo";
       }
     } else {
-      const body = (await request.json()) as Record<string, unknown>;
+      const rawBody = await request.text();
+      if (Buffer.byteLength(rawBody, "utf8") > MAX_JSON_BYTES) {
+        return NextResponse.json(
+          { error: "Request body is too large (max 16KB)." },
+          {
+            status: 413,
+            headers: {
+              "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt),
+            },
+          }
+        );
+      }
+      const body = (rawBody ? JSON.parse(rawBody) : {}) as Record<string, unknown>;
       sessionId = String(body.sessionId || "default").slice(0, 64);
       language = body.language === "urdu" ? "urdu" : "roman";
       if (typeof body.text === "string" && body.text.trim()) {
@@ -72,14 +184,20 @@ export async function POST(request: Request) {
     if (text && text.length > MAX_TEXT_LENGTH) {
       return NextResponse.json(
         { error: `Text command is too long (max ${MAX_TEXT_LENGTH} characters).` },
-        { status: 400 }
+        {
+          status: 400,
+          headers: { "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt) },
+        }
       );
     }
 
     if (!imageFile && !audioFile && !text) {
       return NextResponse.json(
         { error: "Provide audio, text, or an image." },
-        { status: 400 }
+        {
+          status: 400,
+          headers: { "Server-Timing": formatServerTiming(authMs, aiMs, Date.now() - startedAt) },
+        }
       );
     }
 
@@ -88,11 +206,13 @@ export async function POST(request: Request) {
 
     if (imageFile) {
       const buf = Buffer.from(await imageFile.arrayBuffer());
+      const aiStart = Date.now();
       const extracted = await extractLedgerFromImage({
         base64: buf.toString("base64"),
-        mimeType: imageFile.type || "image/jpeg",
+        mimeType: imageMimeType,
         language,
       });
+      aiMs = Date.now() - aiStart;
       const latencyMs = Date.now() - startedAt;
       runInBackground(() =>
         recordAgentTelemetry({
@@ -111,7 +231,12 @@ export async function POST(request: Request) {
           actions: [],
           extractedRows: extracted.rows,
         },
-        { headers: rateHeaders }
+        {
+          headers: {
+            ...rateHeaders,
+            "Server-Timing": formatServerTiming(authMs, aiMs, latencyMs),
+          },
+        }
       );
     }
 
@@ -120,10 +245,11 @@ export async function POST(request: Request) {
       const buf = Buffer.from(await audioFile.arrayBuffer());
       audio = {
         base64: buf.toString("base64"),
-        mimeType: audioFile.type || "audio/webm",
+        mimeType: audioMimeType,
       };
     }
 
+    const aiStart = Date.now();
     const result = await runMunshiAgent({
       shopId: auth.shopId,
       sessionId,
@@ -131,6 +257,7 @@ export async function POST(request: Request) {
       text,
       audio,
     });
+    aiMs = Date.now() - aiStart;
 
     const latencyMs = Date.now() - startedAt;
     runInBackground(() =>
@@ -145,17 +272,23 @@ export async function POST(request: Request) {
       })
     );
 
-    return NextResponse.json(result, { headers: rateHeaders });
+    return NextResponse.json(result, {
+      headers: {
+        ...rateHeaders,
+        "Server-Timing": formatServerTiming(authMs, aiMs, latencyMs),
+      },
+    });
   } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const timingHeader = { "Server-Timing": formatServerTiming(authMs, aiMs, latencyMs) };
     if (err instanceof AuthError) {
-      return NextResponse.json({ error: err.message }, { status: 401 });
+      return NextResponse.json({ error: err.message }, { status: 401, headers: timingHeader });
     }
     if (err instanceof ForbiddenError) {
-      return NextResponse.json({ error: err.message }, { status: 403 });
+      return NextResponse.json({ error: err.message }, { status: 403, headers: timingHeader });
     }
     if (err instanceof RateLimitError) {
       if (shopId) {
-        const latencyMs = Date.now() - startedAt;
         runInBackground(() =>
           recordAgentTelemetry({
             shopId,
@@ -174,12 +307,11 @@ export async function POST(request: Request) {
           window: err.meta.window,
           retryAfterSec: err.meta.retryAfterSec,
         },
-        { status: 429, headers: buildRateLimitHeaders(err.meta) }
+        { status: 429, headers: { ...buildRateLimitHeaders(err.meta), ...timingHeader } }
       );
     }
     if (isUpstreamRateLimitError(err)) {
       if (shopId) {
-        const latencyMs = Date.now() - startedAt;
         runInBackground(() =>
           recordAgentTelemetry({
             shopId,
@@ -199,11 +331,10 @@ export async function POST(request: Request) {
           window: "minute",
           retryAfterSec,
         },
-        { status: 429, headers: { "Retry-After": String(retryAfterSec) } }
+        { status: 429, headers: { "Retry-After": String(retryAfterSec), ...timingHeader } }
       );
     }
     if (shopId) {
-      const latencyMs = Date.now() - startedAt;
       const errorCode = err instanceof Error ? err.name || err.message : "AGENT_ERROR";
       runInBackground(() =>
         recordAgentTelemetry({
@@ -219,7 +350,7 @@ export async function POST(request: Request) {
     console.error("[/api/agent] Error:", err);
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Agent request failed" },
-      { status: 500 }
+      { status: 500, headers: timingHeader }
     );
   }
 }

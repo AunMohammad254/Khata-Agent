@@ -664,6 +664,179 @@ describe("Khata Feature Screens & Accessibility", () => {
     assert.equal(agentCalls, 1);
   });
 
+  it("HomeDashboard merges affectedCustomers + summaryDelta without refetching /api/customers and routes Undo to POST /api/transactions/undo", async () => {
+    let customerFetches = 0;
+    let agentCalls = 0;
+    let undoCalls = 0;
+    const nowIso = new Date().toISOString();
+
+    mockFetchImpl = async (url: string, init?: RequestInit) => {
+      if (url === "/api/customers") {
+        customerFetches++;
+        return new Response(
+          JSON.stringify({
+            shopName: "Bismillah Kiryana",
+            totalBaqi: 1700,
+            todayVasooli: 200,
+            todayCredit: 500,
+            owedCount: 1,
+            customers: [
+              {
+                id: "c1",
+                name: "Ahmed Doodh Wala",
+                aliases: ["ahmed"],
+                phone: "+923001234567",
+                balance: 1700,
+                lastActivityAt: nowIso,
+                lastItem: "Doodh 2kg",
+                createdAt: nowIso,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/agent") {
+        agentCalls++;
+        return new Response(
+          JSON.stringify({
+            sessionId: "s1",
+            transcript: "Ahmed ne 500 ka doodh udhaar liya",
+            reply: "Ahmed Doodh Wala ke 500 udhaar likh diye.",
+            actions: [
+              {
+                tool: "add_credit",
+                summary: "+Rs 500 Ahmed Doodh Wala",
+                customerId: "c1",
+                customerName: "Ahmed Doodh Wala",
+                type: "credit",
+                amount: 500,
+              },
+            ],
+            affectedCustomers: [
+              {
+                id: "c1",
+                name: "Ahmed Doodh Wala",
+                aliases: ["ahmed"],
+                phone: "+923001234567",
+                balance: 2200,
+                lastActivityAt: nowIso,
+                lastItem: "Doodh",
+                createdAt: nowIso,
+              },
+            ],
+            summaryDelta: {
+              balanceDelta: 500,
+              todayVasooliDelta: 0,
+              todayCreditDelta: 500,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/transactions/undo" && init?.method === "POST") {
+        undoCalls++;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            undone: true,
+            action: {
+              tool: "undo_last",
+              summary: "Undo +Rs 500 Ahmed Doodh Wala",
+              customerId: "c1",
+              customerName: "Ahmed Doodh Wala",
+              type: "credit",
+              amount: 500,
+            },
+            customer: {
+              id: "c1",
+              name: "Ahmed Doodh Wala",
+              aliases: ["ahmed"],
+              phone: "+923001234567",
+              balance: 1700,
+              lastActivityAt: nowIso,
+              lastItem: "Doodh 2kg",
+              createdAt: nowIso,
+            },
+            summaryDelta: {
+              balanceDelta: -500,
+              todayVasooliDelta: 0,
+              todayCreditDelta: -500,
+            },
+            reply: "Aakhri entry wapas kar di gayi.",
+            replyUrdu: "آخری اندراج واپس کر دیا گیا۔",
+            replyRoman: "Aakhri entry wapas kar di gayi.",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const { getByText, getAllByText, getByLabelText } = wrap(<HomeDashboard />);
+    await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala")));
+    assert.equal(customerFetches, 1);
+
+    // Send agent command returning affectedCustomers + summaryDelta
+    fireEvent.click(getByLabelText("Type command"));
+    fireEvent.click(getByText("Ahmed ne 500 ka doodh udhaar liya"));
+    await waitFor(() => assert.ok(getByText("Ahmed Doodh Wala ke 500 udhaar likh diye.")));
+    await waitFor(() => assert.ok(getAllByText("Rs 2,200").length >= 1));
+    assert.equal(agentCalls, 1);
+    assert.equal(customerFetches, 1); // Zero extra /api/customers refetch!
+
+    // Click Undo -> routes directly to POST /api/transactions/undo (0 extra /api/agent calls)
+    fireEvent.click(getAllByText("Undo / Wapas")[0]);
+    await waitFor(() => assert.ok(getAllByText("Aakhri entry wapas kar di gayi.").length >= 1));
+    await waitFor(() => assert.ok(getAllByText("Rs 1,700").length >= 1));
+    assert.equal(undoCalls, 1);
+    assert.equal(agentCalls, 1);
+    assert.equal(customerFetches, 1);
+  });
+
+  it("AppPreferencesProvider selects script-appropriate TTS voice for Urdu vs Roman Urdu", () => {
+    const spokenLangs: string[] = [];
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: {
+        cancel: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getVoices: () => [
+          { lang: "ur-PK", name: "Urdu PK" },
+          { lang: "en-PK", name: "English PK" },
+        ],
+        speak: (u: { lang: string }) => {
+          spokenLangs.push(u.lang);
+        },
+      },
+    });
+
+    function Trigger() {
+      const { speakText } = useAppPreferences();
+      return (
+        <>
+          <button type="button" onClick={() => speakText("Ahmed ke 500 udhaar likh diye")}>
+            speak-roman
+          </button>
+          <button type="button" onClick={() => speakText("احمد کے 500 ادھار لکھ دیے")}>
+            speak-urdu
+          </button>
+        </>
+      );
+    }
+
+    const { getByText } = render(
+      <AppPreferencesProvider>
+        <Trigger />
+      </AppPreferencesProvider>
+    );
+
+    fireEvent.click(getByText("speak-roman"));
+    fireEvent.click(getByText("speak-urdu"));
+    assert.deepEqual(spokenLangs, ["en-PK", "ur-PK"]);
+  });
+
   it("CustomerDetailView supports inline phone save when phone is missing and 404 fallback", async () => {
     mockFetchImpl = async (_url: string, init?: RequestInit) => {
       if (init?.method === "PATCH") {
