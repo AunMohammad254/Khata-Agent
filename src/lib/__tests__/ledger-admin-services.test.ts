@@ -17,12 +17,14 @@ const {
   listDues,
   recordPayment,
   seedDemoDukaan,
+  startOfTodayPktIso,
   undoLastTransaction,
   updateCustomerPhone,
 } = await import("../ledger-service.ts");
 
 const {
   DAILY_METRIC_SHARD_COUNT,
+  clearAdminOverviewCache,
   getAdminOverview,
   listAdminAuditLogs,
   listAdminShops,
@@ -32,10 +34,13 @@ const {
   updateShopStatus,
 } = await import("../admin-service.ts");
 
+const { invalidateShopStatusCache } = await import("../auth-server.ts");
 const { runInBackground } = await import("../background.ts");
 
 beforeEach(() => {
   resetFirebaseMocks();
+  clearAdminOverviewCache();
+  invalidateShopStatusCache();
 });
 
 describe("ledger-service transactional CRUD & per-shop isolation", () => {
@@ -153,6 +158,51 @@ describe("ledger-service transactional CRUD & per-shop isolation", () => {
     const kamran = await findCustomer("shop-a", "Kamran Electrician");
     assert.equal(kamran.length, 1);
     assert.equal(kamran[0].balance, -250);
+  });
+
+  it("pre-validates all importLedgerRows (0 partial writes on invalid row) and coalesces duplicate customers in one batch", async () => {
+    const ali = await createCustomer("shop-a", "Ali Kiryana");
+    const storeBefore = fakeDb.store.size;
+
+    // Row #1 is valid, Row #2 has invalid amount -> must reject with 0 writes
+    await assert.rejects(() =>
+      importLedgerRows("shop-a", [
+        { customerName: "Ali Kiryana", type: "credit", amount: 500, item: "Aata" },
+        { customerName: "Bad Row", type: "credit", amount: 0, item: "Invalid" },
+      ])
+    );
+    assert.equal(fakeDb.store.size, storeBefore);
+    const aliAfterReject = await getCustomerDetail("shop-a", ali.id);
+    assert.equal(aliAfterReject?.customer.balance, 0);
+    assert.equal(aliAfterReject?.transactions.length, 0);
+
+    // Coalesce multiple rows for existing customer AND multiple rows for a new customer in one batch
+    const res = await importLedgerRows("shop-a", [
+      { customerName: "Ali Kiryana", type: "credit", amount: 600, item: "Ghee" },
+      { customerName: "Ali Kiryana", type: "payment", amount: 200, item: "Cash" },
+      { customerName: "Nadeem Baker", type: "credit", amount: 300, item: "Rusk" },
+      { customerName: "Nadeem Baker", type: "credit", amount: 150, item: "Bread" },
+    ]);
+    assert.equal(res.importedCount, 4);
+    assert.equal(res.updatedCustomerIds.length, 2);
+
+    const aliDetail = await getCustomerDetail("shop-a", ali.id);
+    assert.equal(aliDetail?.customer.balance, 400);
+    assert.equal(aliDetail?.transactions.length, 2);
+
+    const nadeemMatches = await findCustomer("shop-a", "Nadeem Baker");
+    assert.equal(nadeemMatches.length, 1);
+    assert.equal(nadeemMatches[0].balance, 450);
+
+    // Verify PKT (UTC+5) midnight helper
+    assert.equal(
+      startOfTodayPktIso(new Date("2026-12-03T20:00:00.000Z")),
+      "2026-12-03T19:00:00.000Z"
+    );
+    assert.equal(
+      startOfTodayPktIso(new Date("2026-12-03T18:59:59.000Z")),
+      "2026-12-02T19:00:00.000Z"
+    );
   });
 });
 

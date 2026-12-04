@@ -15,8 +15,10 @@ interface AuthContextValue {
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
-  authedFetch: (input: string, init?: RequestInit) => Promise<Response>;
+  authedFetch: (input: string, init?: RequestInit, timeoutMs?: number) => Promise<Response>;
 }
+
+const DEFAULT_FETCH_TIMEOUT_MS = 25_000;
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
 
@@ -50,17 +52,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await firebaseSignOut(auth);
   }, []);
 
-  const authedFetch = React.useCallback(async (input: string, init?: RequestInit) => {
-    const auth = getFirebaseAuth();
-    const current = auth.currentUser;
-    if (!current) {
-      throw new Error("Please sign in first.");
-    }
-    const token = await current.getIdToken();
-    const headers = new Headers(init?.headers);
-    headers.set("Authorization", `Bearer ${token}`);
-    return fetch(input, { ...init, headers });
-  }, []);
+  const authedFetch = React.useCallback(
+    async (input: string, init?: RequestInit, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) => {
+      const auth = getFirebaseAuth();
+      const current = auth.currentUser;
+      if (!current) {
+        throw new Error("Please sign in first.");
+      }
+      const token = await current.getIdToken();
+      const headers = new Headers(init?.headers);
+      headers.set("Authorization", `Bearer ${token}`);
+
+      const controller = new AbortController();
+      const callerSignal = init?.signal;
+      const onCallerAbort = () => controller.abort(callerSignal?.reason);
+
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          controller.abort(callerSignal.reason);
+        } else {
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+      }
+
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+            }, timeoutMs)
+          : null;
+
+      try {
+        return await fetch(input, { ...init, headers, signal: controller.signal });
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (callerSignal) {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+      }
+    },
+    []
+  );
 
   const value = React.useMemo<AuthContextValue>(
     () => ({ user, loading, authError, signInWithGoogle, signOut, authedFetch }),

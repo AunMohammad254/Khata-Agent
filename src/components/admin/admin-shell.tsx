@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -11,9 +12,19 @@ import {
   ShieldAlert,
   Store,
 } from "lucide-react";
-import { SignInScreen } from "@/components/khata/sign-in-screen";
 import { useAuth } from "@/components/providers/auth-provider";
 import { BrandMark } from "@/components/ui/brand-mark";
+
+const SignInScreen = dynamic(
+  () => import("@/components/khata/sign-in-screen").then((m) => m.SignInScreen),
+  {
+    loading: () => (
+      <div className="flex min-h-dvh items-center justify-center bg-background">
+        <div className="size-10 animate-pulse rounded-full bg-emerald-500/40" />
+      </div>
+    ),
+  }
+);
 
 interface AdminShellProps {
   children: React.ReactNode;

@@ -1,4 +1,5 @@
 import { FieldValue, Timestamp, type Firestore } from "firebase-admin/firestore";
+import { invalidateShopStatusCache } from "./auth-server";
 import { getAdminDb } from "./firebase-admin";
 import type {
   AdminAuditLog,
@@ -14,6 +15,13 @@ import type {
 } from "./types";
 
 export const DAILY_METRIC_SHARD_COUNT = 20;
+
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 15_000;
+const adminOverviewCache = new Map<number, { data: AdminOverviewResponse; expiresAt: number }>();
+
+export function clearAdminOverviewCache(): void {
+  adminOverviewCache.clear();
+}
 
 function getDb(db?: Firestore): Firestore {
   return db ?? getAdminDb();
@@ -233,8 +241,14 @@ export async function getAdminOverview(
   const db = getDb(dbOverride);
   const clampedDays = Math.min(30, Math.max(1, Math.round(days)));
 
+  const nowMs = Date.now();
+  const cached = adminOverviewCache.get(clampedDays);
+  if (cached && cached.expiresAt > nowMs) {
+    return cached.data;
+  }
+
   const dateKeys: string[] = [];
-  const now = new Date();
+  const now = new Date(nowMs);
   for (let i = clampedDays - 1; i >= 0; i--) {
     const d = new Date(now);
     d.setDate(now.getDate() - i);
@@ -242,10 +256,45 @@ export async function getAdminOverview(
   }
 
   const daysCol = db.collection("admin_metrics").doc("daily").collection("days");
-  const [legacyDaysSnap, shardSnaps, shopsSnap] = await Promise.all([
+  const shopsCol = db.collection("shops");
+  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const supportsCount =
+    typeof (shopsCol as unknown as { count?: unknown }).count === "function";
+
+  const shopStatsPromise: Promise<{
+    totalShops: number;
+    activeShopsLast7d: number;
+    suspendedShops: number;
+  }> = supportsCount
+    ? Promise.all([
+        shopsCol.count().get(),
+        shopsCol.where("status", "==", "suspended").count().get(),
+        shopsCol.where("lastActiveAt", ">=", sevenDaysAgo).count().get(),
+      ]).then(([totalSnap, suspendedSnap, activeSnap]) => ({
+        totalShops: totalSnap.data().count,
+        suspendedShops: suspendedSnap.data().count,
+        activeShopsLast7d: activeSnap.data().count,
+      }))
+    : shopsCol.get().then((shopsSnap) => {
+        let activeShopsLast7d = 0;
+        let suspendedShops = 0;
+        for (const doc of shopsSnap.docs) {
+          const d = doc.data();
+          if (d.status === "suspended") suspendedShops++;
+          const lastActive = toIso(d.lastActiveAt || d.createdAt);
+          if (lastActive >= sevenDaysAgo) activeShopsLast7d++;
+        }
+        return {
+          totalShops: shopsSnap.size,
+          activeShopsLast7d,
+          suspendedShops,
+        };
+      });
+
+  const [legacyDaysSnap, shardSnaps, shopStats] = await Promise.all([
     daysCol.where("date", ">=", dateKeys[0]).get(),
     Promise.all(dateKeys.map((date) => daysCol.doc(date).collection("shards").get())),
-    db.collection("shops").get(),
+    shopStatsPromise,
   ]);
 
   const byDate = new Map<string, AdminDailyMetric>(
@@ -299,16 +348,6 @@ export async function getAdminOverview(
     }
   );
 
-  const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  let activeShopsLast7d = 0;
-  let suspendedShops = 0;
-  for (const doc of shopsSnap.docs) {
-    const d = doc.data();
-    if (d.status === "suspended") suspendedShops++;
-    const lastActive = toIso(d.lastActiveAt || d.createdAt);
-    if (lastActive >= sevenDaysAgo) activeShopsLast7d++;
-  }
-
   const successRatePct =
     totalsAcc.agentRequestsTotal > 0
       ? Math.round(
@@ -323,10 +362,10 @@ export async function getAdminOverview(
       ? Math.round(totalsAcc.totalLatencyMs / totalsAcc.agentRequestsTotal)
       : 0;
 
-  return {
-    totalShops: shopsSnap.size,
-    activeShopsLast7d,
-    suspendedShops,
+  const result: AdminOverviewResponse = {
+    totalShops: shopStats.totalShops,
+    activeShopsLast7d: shopStats.activeShopsLast7d,
+    suspendedShops: shopStats.suspendedShops,
     totals: {
       agentRequestsTotal: totalsAcc.agentRequestsTotal,
       agentRequestsFailed: totalsAcc.agentRequestsFailed,
@@ -348,6 +387,13 @@ export async function getAdminOverview(
       process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID ||
       "khata-agent-516521",
   };
+
+  adminOverviewCache.set(clampedDays, {
+    data: result,
+    expiresAt: nowMs + ADMIN_OVERVIEW_CACHE_TTL_MS,
+  });
+
+  return result;
 }
 
 export async function listAdminShops(
@@ -402,6 +448,9 @@ export async function updateShopStatus(
     status: params.status,
     updatedAt: new Date().toISOString(),
   });
+
+  invalidateShopStatusCache(params.shopId);
+  clearAdminOverviewCache();
 
   await recordAdminAction(
     {

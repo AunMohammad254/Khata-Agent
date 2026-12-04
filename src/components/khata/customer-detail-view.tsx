@@ -43,7 +43,7 @@ export function CustomerDetailView({ customerId }: { customerId: string }) {
   const loadDetail = React.useCallback(async () => {
     setError(null);
     try {
-      const res = await authedFetch(`/api/customers/${customerId}?tone=${tone}`);
+      const res = await authedFetch(`/api/customers/${customerId}`);
       const json = (await res.json()) as CustomerDetailPayload & { error?: string };
       if (!res.ok) throw new Error(json.error || "Customer not found.");
       setData(json);
@@ -53,7 +53,7 @@ export function CustomerDetailView({ customerId }: { customerId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [authedFetch, customerId, tone]);
+  }, [authedFetch, customerId]);
 
   React.useEffect(() => {
     void loadDetail();

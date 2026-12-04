@@ -15,10 +15,91 @@ interface PhotoImportModalProps {
   onImported: (summary: CustomerListResponse, count: number) => void;
 }
 
+const MAX_PHOTO_EDGE_PX = 1440;
+const PHOTO_JPEG_QUALITY = 0.8;
+const PREVIEW_MAX_EDGE_PX = 256;
+
+async function compressRegisterPhoto(
+  file: File
+): Promise<{ uploadFile: File; previewBlob: Blob }> {
+  if (
+    typeof window === "undefined" ||
+    typeof createImageBitmap !== "function" ||
+    !file.type.startsWith("image/")
+  ) {
+    return { uploadFile: file, previewBlob: file };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    bitmap = await createImageBitmap(file);
+    const { width, height } = bitmap;
+    if (!width || !height) {
+      return { uploadFile: file, previewBlob: file };
+    }
+
+    const scale = Math.min(1, MAX_PHOTO_EDGE_PX / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return { uploadFile: file, previewBlob: file };
+    }
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+
+    const compressedBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", PHOTO_JPEG_QUALITY)
+    );
+    if (!compressedBlob) {
+      return { uploadFile: file, previewBlob: file };
+    }
+
+    const baseName = file.name.replace(/\.[^.]+$/, "") || "khata-register";
+    const uploadFile = new File([compressedBlob], `${baseName}.jpg`, {
+      type: "image/jpeg",
+      lastModified: Date.now(),
+    });
+
+    // Generate a tiny thumbnail blob so budget Android doesn't decode a large bitmap for a 56x64 preview
+    let previewBlob: Blob = compressedBlob;
+    const thumbScale = Math.min(1, PREVIEW_MAX_EDGE_PX / Math.max(width, height));
+    const thumbCanvas = document.createElement("canvas");
+    thumbCanvas.width = Math.max(1, Math.round(width * thumbScale));
+    thumbCanvas.height = Math.max(1, Math.round(height * thumbScale));
+    const thumbCtx = thumbCanvas.getContext("2d");
+    if (thumbCtx) {
+      thumbCtx.drawImage(bitmap, 0, 0, thumbCanvas.width, thumbCanvas.height);
+      const thumb = await new Promise<Blob | null>((resolve) =>
+        thumbCanvas.toBlob(resolve, "image/jpeg", 0.72)
+      );
+      if (thumb) previewBlob = thumb;
+    }
+
+    return { uploadFile, previewBlob };
+  } catch {
+    return { uploadFile: file, previewBlob: file };
+  } finally {
+    bitmap?.close?.();
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
 export function PhotoImportModal({ open, onClose, onImported }: PhotoImportModalProps) {
   const { language, copy } = useAppPreferences();
   const { authedFetch } = useAuth();
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const previewUrlRef = React.useRef<string | null>(null);
+  const scanAbortRef = React.useRef<AbortController | null>(null);
 
   const [previewUrl, setPreviewUrl] = React.useState<string | null>(null);
   const [scanning, setScanning] = React.useState(false);
@@ -27,40 +108,76 @@ export function PhotoImportModal({ open, onClose, onImported }: PhotoImportModal
   const [message, setMessage] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
+  const replacePreviewUrl = React.useCallback((nextUrl: string | null) => {
+    if (previewUrlRef.current && previewUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    previewUrlRef.current = nextUrl;
+    setPreviewUrl(nextUrl);
+  }, []);
+
+  const abortActiveScan = React.useCallback(() => {
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+      scanAbortRef.current = null;
+    }
+  }, []);
+
   const reset = React.useCallback(() => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl(null);
+    abortActiveScan();
+    replacePreviewUrl(null);
     setRows([]);
     setMessage(null);
     setError(null);
     setScanning(false);
     setSaving(false);
-  }, [previewUrl]);
+  }, [abortActiveScan, replacePreviewUrl]);
 
   React.useEffect(() => {
     if (!open) reset();
   }, [open, reset]);
 
+  React.useEffect(() => {
+    return () => {
+      abortActiveScan();
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
+  }, [abortActiveScan]);
+
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    abortActiveScan();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+
     setError(null);
     setMessage(null);
     setRows([]);
-
-    const url = URL.createObjectURL(file);
-    setPreviewUrl(url);
     setScanning(true);
 
     try {
+      const { uploadFile, previewBlob } = await compressRegisterPhoto(file);
+      if (controller.signal.aborted) return;
+
+      const url = URL.createObjectURL(previewBlob);
+      replacePreviewUrl(url);
+
       const form = new FormData();
-      form.append("image", file);
+      form.append("image", uploadFile);
       form.append("language", language);
 
       const res = await authedFetch("/api/agent", {
         method: "POST",
         body: form,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
+
       const data = (await res.json()) as AgentResponse & {
         error?: string;
         retryAfterSec?: number;
@@ -80,9 +197,13 @@ export function PhotoImportModal({ open, onClose, onImported }: PhotoImportModal
       setRows(data.extractedRows || []);
       setMessage(data.reply);
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
       setError(err instanceof Error ? err.message : "Failed to extract ledger rows.");
     } finally {
-      setScanning(false);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        setScanning(false);
+      }
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };

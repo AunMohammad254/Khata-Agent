@@ -27,6 +27,27 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
   const [theme, setTheme] = React.useState<ThemeMode>("dark");
   const [language, setLanguageState] = React.useState<ScriptLanguage>("roman");
   const [isSpeaking, setIsSpeaking] = React.useState(false);
+  const voicesRef = React.useRef<SpeechSynthesisVoice[]>([]);
+
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    const loadVoices = () => {
+      try {
+        const available = synth.getVoices?.() ?? [];
+        if (available.length > 0) {
+          voicesRef.current = available;
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    loadVoices();
+    synth.addEventListener?.("voiceschanged", loadVoices);
+    return () => {
+      synth.removeEventListener?.("voiceschanged", loadVoices);
+    };
+  }, []);
 
   React.useEffect(() => {
     try {
@@ -78,16 +99,24 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     try {
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
-      const voices = window.speechSynthesis.getVoices();
-      const urduVoice =
-        voices.find((v) => v.lang.toLowerCase() === "ur-pk") ||
-        voices.find((v) => v.lang.toLowerCase().startsWith("ur")) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith("hi"));
-      if (urduVoice) {
-        utterance.voice = urduVoice;
-        utterance.lang = urduVoice.lang;
+      const voices =
+        voicesRef.current.length > 0
+          ? voicesRef.current
+          : (window.speechSynthesis.getVoices?.() ?? []);
+      const hasUrduScript = /[\u0600-\u06FF]/.test(text);
+      const matchedVoice = hasUrduScript
+        ? voices.find((v) => v.lang.toLowerCase() === "ur-pk") ||
+          voices.find((v) => v.lang.toLowerCase().startsWith("ur")) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith("hi"))
+        : voices.find((v) => v.lang.toLowerCase() === "en-pk") ||
+          voices.find((v) => v.lang.toLowerCase() === "en-in") ||
+          voices.find((v) => v.lang.toLowerCase() === "en-gb") ||
+          voices.find((v) => v.lang.toLowerCase().startsWith("en"));
+      if (matchedVoice) {
+        utterance.voice = matchedVoice;
+        utterance.lang = matchedVoice.lang;
       } else {
-        utterance.lang = "ur-PK";
+        utterance.lang = hasUrduScript ? "ur-PK" : "en-PK";
       }
       utterance.rate = 0.96;
       utterance.onstart = () => setIsSpeaking(true);

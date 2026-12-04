@@ -18,6 +18,7 @@ const naskh = localFont({
   style: "normal",
   variable: "--font-naskh",
   display: "swap",
+  preload: false,
 });
 
 const nastaliq = localFont({
@@ -26,7 +27,10 @@ const nastaliq = localFont({
   style: "normal",
   variable: "--font-nastaliq",
   display: "swap",
+  preload: false,
 });
+
+const BOOT_PREFERENCES_SCRIPT = `(function(){try{var r=document.documentElement;var t=localStorage.getItem("khata-theme");if(t==="light"){r.classList.remove("dark");}else if(t==="dark"){r.classList.add("dark");}var l=localStorage.getItem("khata-lang");if(l==="urdu"){r.dir="rtl";r.lang="ur";}else if(l==="roman"){r.dir="ltr";r.lang="en";}}catch(e){}})();`;
 
 export const metadata: Metadata = {
   title: "Khata Agent — Munshi Voice Udhaar Ledger",
@@ -51,7 +55,6 @@ export const viewport: Viewport = {
   themeColor: "#09090B",
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
 };
 
 export default function RootLayout({
@@ -66,6 +69,9 @@ export default function RootLayout({
       className={`dark ${jakarta.variable} ${naskh.variable} ${nastaliq.variable}`}
       suppressHydrationWarning
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: BOOT_PREFERENCES_SCRIPT }} />
+      </head>
       <body className="min-h-dvh bg-background text-foreground antialiased selection:bg-emerald-500/30">
         <AppPreferencesProvider>
           <AuthProvider>{children}</AuthProvider>

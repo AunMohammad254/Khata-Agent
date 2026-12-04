@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -18,20 +19,108 @@ import {
   Sun,
   Volume2,
 } from "lucide-react";
-import { KeyboardDrawer } from "@/components/khata/keyboard-drawer";
-import { PhotoImportModal } from "@/components/khata/photo-import-modal";
-import { VoiceStageOverlay } from "@/components/khata/voice-stage-overlay";
 import { useAppPreferences } from "@/components/providers/app-preferences-provider";
 import { useAuth } from "@/components/providers/auth-provider";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { MorphingDynamicIsland, type IslandState } from "@/components/ui/morphing-dynamic-island";
 import { NumberTicker } from "@/components/ui/number-ticker";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
-import type { AgentResponse, Customer, CustomerListResponse, ScriptLanguage } from "@/lib/types";
+import type {
+  AgentResponse,
+  Customer,
+  CustomerListResponse,
+  ScriptLanguage,
+  UndoTransactionResponse,
+} from "@/lib/types";
 import { formatPKR, formatRelativeTime } from "@/lib/utils";
 import { buildReminderMessages, buildWhatsAppLink } from "@/lib/validation";
 
+const KeyboardDrawer = dynamic(
+  () => import("@/components/khata/keyboard-drawer").then((m) => m.KeyboardDrawer),
+  { ssr: false }
+);
+const PhotoImportModal = dynamic(
+  () => import("@/components/khata/photo-import-modal").then((m) => m.PhotoImportModal),
+  { ssr: false }
+);
+const VoiceStageOverlay = dynamic(
+  () => import("@/components/khata/voice-stage-overlay").then((m) => m.VoiceStageOverlay),
+  { ssr: false }
+);
+
 type SortMode = "amount" | "oldest" | "all";
+
+const MAX_RECORDING_SECONDS = 30;
+const VOICE_AUDIO_BPS = 20_000;
+const CUSTOMER_PAGE_SIZE = 30;
+
+function readCachedSummary(cacheKey: string | null): CustomerListResponse | null {
+  if (!cacheKey || typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CustomerListResponse> | null;
+    if (
+      parsed &&
+      typeof parsed.shopName === "string" &&
+      typeof parsed.totalBaqi === "number" &&
+      Array.isArray(parsed.customers)
+    ) {
+      return {
+        shopName: parsed.shopName,
+        totalBaqi: parsed.totalBaqi,
+        todayVasooli: typeof parsed.todayVasooli === "number" ? parsed.todayVasooli : 0,
+        todayCredit: typeof parsed.todayCredit === "number" ? parsed.todayCredit : 0,
+        owedCount: typeof parsed.owedCount === "number" ? parsed.owedCount : 0,
+        customers: parsed.customers,
+      };
+    }
+  } catch {
+    // Ignore storage/parse errors
+  }
+  return null;
+}
+
+function writeCachedSummary(cacheKey: string | null, data: CustomerListResponse): void {
+  if (!cacheKey || typeof window === "undefined") return;
+  try {
+    localStorage.setItem(cacheKey, JSON.stringify(data));
+  } catch {
+    // Ignore quota/storage errors
+  }
+}
+
+function applySummaryPatch(
+  prev: CustomerListResponse,
+  affectedCustomers?: Customer[],
+  summaryDelta?: { balanceDelta: number; todayVasooliDelta: number; todayCreditDelta: number }
+): CustomerListResponse {
+  let nextCustomers = prev.customers;
+  if (affectedCustomers && affectedCustomers.length > 0) {
+    const byId = new Map<string, Customer>();
+    for (const c of prev.customers) byId.set(c.id, c);
+    for (const updated of affectedCustomers) byId.set(updated.id, updated);
+    nextCustomers = Array.from(byId.values());
+  }
+
+  const totalBaqi =
+    affectedCustomers && affectedCustomers.length > 0
+      ? nextCustomers.reduce((sum, c) => sum + (c.balance > 0 ? c.balance : 0), 0)
+      : Math.max(0, prev.totalBaqi + (summaryDelta?.balanceDelta ?? 0));
+  const owedCount =
+    affectedCustomers && affectedCustomers.length > 0
+      ? nextCustomers.filter((c) => c.balance > 0).length
+      : prev.owedCount;
+
+  return {
+    ...prev,
+    customers: nextCustomers,
+    totalBaqi,
+    owedCount,
+    todayVasooli: Math.max(0, prev.todayVasooli + (summaryDelta?.todayVasooliDelta ?? 0)),
+    todayCredit: Math.max(0, prev.todayCredit + (summaryDelta?.todayCreditDelta ?? 0)),
+  };
+}
 
 interface CustomerRowProps {
   customer: Customer;
@@ -66,6 +155,7 @@ const CustomerRow = React.memo(function CustomerRow({
   return (
     <div
       onClick={() => onToggle(c.id)}
+      style={{ contentVisibility: "auto", containIntrinsicSize: "auto 78px" }}
       className={`spotlight-card cursor-pointer rounded-2xl border bg-card p-4 ${
         isExpanded ? "spotlight-card-active" : "border-border"
       }`}
@@ -139,32 +229,67 @@ const CustomerRow = React.memo(function CustomerRow({
 export function HomeDashboard() {
   const { theme, language, copy, toggleTheme, setLanguage, speakText, stopSpeaking } =
     useAppPreferences();
-  const { authedFetch, signOut } = useAuth();
+  const { user, authedFetch, signOut } = useAuth();
+  const summaryCacheKey = user?.uid ? `khata-summary-v1:${user.uid}` : null;
 
-  const [summary, setSummary] = React.useState<CustomerListResponse>({
-    shopName: copy.defaultShopName,
-    totalBaqi: 0,
-    todayVasooli: 0,
-    todayCredit: 0,
-    owedCount: 0,
-    customers: [],
-  });
-  const [loading, setLoading] = React.useState(true);
+  const initialCachedRef = React.useRef<CustomerListResponse | null | undefined>(undefined);
+  if (initialCachedRef.current === undefined) {
+    initialCachedRef.current = readCachedSummary(summaryCacheKey);
+  }
+
+  const [summary, setSummaryState] = React.useState<CustomerListResponse>(
+    () =>
+      initialCachedRef.current ?? {
+        shopName: copy.defaultShopName,
+        totalBaqi: 0,
+        todayVasooli: 0,
+        todayCredit: 0,
+        owedCount: 0,
+        customers: [],
+      }
+  );
+  const [loading, setLoading] = React.useState(() => initialCachedRef.current === null);
   const [seeding, setSeeding] = React.useState(false);
   const [hideBalance, setHideBalance] = React.useState(false);
   const [sortMode, setSortMode] = React.useState<SortMode>("amount");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [expandedId, setExpandedId] = React.useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = React.useState(CUSTOMER_PAGE_SIZE);
 
-  // Modals & Overlays
+  const setSummary = React.useCallback(
+    (updater: React.SetStateAction<CustomerListResponse>) => {
+      setSummaryState((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        writeCachedSummary(summaryCacheKey, next);
+        return next;
+      });
+    },
+    [summaryCacheKey]
+  );
+
+  // Modals & Overlays (mounted lazily on first open to cut initial bundle/hydration)
   const [keyboardOpen, setKeyboardOpen] = React.useState(false);
   const [photoOpen, setPhotoOpen] = React.useState(false);
   const [voiceStageOpen, setVoiceStageOpen] = React.useState(false);
+  const [hasOpenedKeyboard, setHasOpenedKeyboard] = React.useState(false);
+  const [hasOpenedPhoto, setHasOpenedPhoto] = React.useState(false);
+  const [hasOpenedVoice, setHasOpenedVoice] = React.useState(false);
   const [islandExpanded, setIslandExpanded] = React.useState(false);
+
+  React.useEffect(() => {
+    if (keyboardOpen) setHasOpenedKeyboard(true);
+  }, [keyboardOpen]);
+  React.useEffect(() => {
+    if (photoOpen) setHasOpenedPhoto(true);
+  }, [photoOpen]);
+  React.useEffect(() => {
+    if (voiceStageOpen) setHasOpenedVoice(true);
+  }, [voiceStageOpen]);
 
   // Voice + Agent state
   const sessionIdRef = React.useRef<string>(`sess-${Date.now()}`);
   const cooldownUntilRef = React.useRef<number>(0);
+  const isThinkingRef = React.useRef(false);
   const [orbMode, setOrbMode] = React.useState<VoiceOrbMode>("idle");
   const [recordingStartedAt, setRecordingStartedAt] = React.useState<number | null>(null);
   const [lastResponse, setLastResponse] = React.useState<AgentResponse | null>(null);
@@ -176,6 +301,9 @@ export function HomeDashboard() {
   const streamRef = React.useRef<MediaStream | null>(null);
   const chunksRef = React.useRef<Blob[]>([]);
   const cancelledRef = React.useRef(false);
+  const startingRecordingRef = React.useRef(false);
+  const recordingCancelledBeforeReadyRef = React.useRef(false);
+  const maxDurationTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioContextRef = React.useRef<AudioContext | null>(null);
   const analyserRafRef = React.useRef<number>(0);
   const audioLevelRef = React.useRef<number>(0);
@@ -198,13 +326,17 @@ export function HomeDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [authedFetch, showToast]);
+  }, [authedFetch, setSummary, showToast]);
 
   React.useEffect(() => {
     void loadCustomers();
   }, [loadCustomers]);
 
   const cleanupAudioHardware = React.useCallback(() => {
+    if (maxDurationTimerRef.current) {
+      clearTimeout(maxDurationTimerRef.current);
+      maxDurationTimerRef.current = null;
+    }
     if (analyserRafRef.current) {
       cancelAnimationFrame(analyserRafRef.current);
       analyserRafRef.current = 0;
@@ -227,6 +359,8 @@ export function HomeDashboard() {
 
   const dispatchAgentPayload = React.useCallback(
     async (payload: { text?: string; audioBlob?: Blob; mimeType?: string }) => {
+      if (isThinkingRef.current) return;
+
       const remainingSec = Math.ceil((cooldownUntilRef.current - Date.now()) / 1000);
       if (remainingSec > 0) {
         setAgentError(copy.rateLimited(remainingSec));
@@ -235,6 +369,7 @@ export function HomeDashboard() {
         return;
       }
 
+      isThinkingRef.current = true;
       setAgentError(null);
       setOrbMode("thinking");
       setVoiceStageOpen(true);
@@ -273,35 +408,80 @@ export function HomeDashboard() {
         }
 
         setLastResponse(data);
-        setOrbMode("speaking");
+        setOrbMode("idle");
         if (data.reply) {
           speakText(data.reply);
         }
-        // Refresh full summary so Kul Baqi & Aaj Vasooli stay authoritative
-        await loadCustomers();
+
+        const hasMutatingAction = (data.actions ?? []).some(
+          (a) =>
+            a.tool === "add_credit" ||
+            a.tool === "record_payment" ||
+            a.tool === "create_customer" ||
+            a.tool === "undo_last"
+        );
+        if (data.affectedCustomers && data.affectedCustomers.length > 0) {
+          setSummary((prev) => applySummaryPatch(prev, data.affectedCustomers, data.summaryDelta));
+        } else if (hasMutatingAction) {
+          await loadCustomers();
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Agent request failed.";
         setAgentError(msg);
         setOrbMode("idle");
+      } finally {
+        isThinkingRef.current = false;
       }
     },
-    [authedFetch, copy, language, loadCustomers, speakText]
+    [authedFetch, copy, language, loadCustomers, setSummary, speakText]
   );
+
+  const stopAndSendRecording = React.useCallback(() => {
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      cancelledRef.current = false;
+      rec.stop();
+    } else if (startingRecordingRef.current) {
+      // User released hold before getUserMedia resolved; abort cleanly on resolution
+      recordingCancelledBeforeReadyRef.current = true;
+      cancelledRef.current = true;
+    }
+  }, []);
 
   const startVoiceRecording = React.useCallback(async () => {
     stopSpeaking();
     setAgentError(null);
     cancelledRef.current = false;
+    recordingCancelledBeforeReadyRef.current = false;
+    startingRecordingRef.current = true;
     setVoiceStageOpen(true);
 
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      startingRecordingRef.current = false;
       setAgentError("Microphone is not supported in this browser. Try Keyboard mode.");
       setOrbMode("idle");
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          sampleRate: 16000,
+          noiseSuppression: true,
+          echoCancellation: true,
+        },
+      });
+      startingRecordingRef.current = false;
+
+      if (recordingCancelledBeforeReadyRef.current || cancelledRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        cleanupAudioHardware();
+        setRecordingStartedAt(null);
+        setOrbMode("idle");
+        return;
+      }
+
       streamRef.current = stream;
 
       // Live Web Audio amplitude feed for 60fps VoiceOrb response
@@ -339,9 +519,14 @@ export function HomeDashboard() {
       const mimeType =
         preferredTypes.find((t) => MediaRecorder.isTypeSupported?.(t)) || "";
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const recorderOptions: MediaRecorderOptions = { audioBitsPerSecond: VOICE_AUDIO_BPS };
+      if (mimeType) recorderOptions.mimeType = mimeType;
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, recorderOptions);
+      } catch {
+        recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      }
 
       chunksRef.current = [];
       recorder.ondataavailable = (ev) => {
@@ -366,7 +551,11 @@ export function HomeDashboard() {
       recorder.start();
       setOrbMode("listening");
       setRecordingStartedAt(Date.now());
+      maxDurationTimerRef.current = setTimeout(() => {
+        stopAndSendRecording();
+      }, MAX_RECORDING_SECONDS * 1000);
     } catch {
+      startingRecordingRef.current = false;
       cleanupAudioHardware();
       setRecordingStartedAt(null);
       setOrbMode("idle");
@@ -376,18 +565,13 @@ export function HomeDashboard() {
           : "Mic permission denied. Please allow microphone access or use Keyboard mode."
       );
     }
-  }, [cleanupAudioHardware, dispatchAgentPayload, language, stopSpeaking]);
-
-  const stopAndSendRecording = React.useCallback(() => {
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== "inactive") {
-      cancelledRef.current = false;
-      rec.stop();
-    }
-  }, []);
+  }, [cleanupAudioHardware, dispatchAgentPayload, language, stopAndSendRecording, stopSpeaking]);
 
   const cancelRecording = React.useCallback(() => {
     cancelledRef.current = true;
+    if (startingRecordingRef.current) {
+      recordingCancelledBeforeReadyRef.current = true;
+    }
     const rec = mediaRecorderRef.current;
     if (rec && rec.state !== "inactive") {
       rec.stop();
@@ -406,9 +590,51 @@ export function HomeDashboard() {
     [dispatchAgentPayload]
   );
 
-  const handleUndoLast = React.useCallback(() => {
-    void dispatchAgentPayload({ text: "Galti ho gayi, aakhri entry undo wapas karo" });
-  }, [dispatchAgentPayload]);
+  const handleUndoLast = React.useCallback(async () => {
+    if (isThinkingRef.current) return;
+    isThinkingRef.current = true;
+    setAgentError(null);
+    setOrbMode("thinking");
+    try {
+      const res = await authedFetch("/api/transactions/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language }),
+      });
+      const data = (await res.json()) as UndoTransactionResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || "Could not undo last transaction.");
+      }
+
+      const replyText =
+        language === "urdu" ? data.replyUrdu || data.reply : data.replyRoman || data.reply;
+
+      if (data.customer) {
+        setSummary((prev) => applySummaryPatch(prev, [data.customer!], data.summaryDelta));
+      } else if (data.undone) {
+        await loadCustomers();
+      }
+
+      setLastResponse({
+        sessionId: sessionIdRef.current,
+        reply: replyText,
+        replyUrdu: data.replyUrdu,
+        replyRoman: data.replyRoman,
+        actions: data.action ? [data.action] : [],
+      });
+      if (replyText) {
+        speakText(replyText);
+      }
+      showToast(replyText);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Undo failed.";
+      setAgentError(msg);
+      showToast(msg);
+    } finally {
+      isThinkingRef.current = false;
+      setOrbMode("idle");
+    }
+  }, [authedFetch, language, loadCustomers, setSummary, showToast, speakText]);
 
   const handleSeedDemo = async () => {
     setSeeding(true);
@@ -440,6 +666,10 @@ export function HomeDashboard() {
 
   const deferredSearchQuery = React.useDeferredValue(searchQuery);
 
+  React.useEffect(() => {
+    setVisibleCount(CUSTOMER_PAGE_SIZE);
+  }, [sortMode, deferredSearchQuery]);
+
   // Filtered & sorted customers
   const visibleCustomers = React.useMemo(() => {
     const q = deferredSearchQuery.trim().toLowerCase();
@@ -459,6 +689,11 @@ export function HomeDashboard() {
     }
     return list;
   }, [summary.customers, sortMode, deferredSearchQuery]);
+
+  const pagedCustomers = React.useMemo(
+    () => visibleCustomers.slice(0, visibleCount),
+    [visibleCustomers, visibleCount]
+  );
 
   const handleToggleCustomer = React.useCallback((id: string) => {
     setExpandedId((prev) => (prev === id ? null : id));
@@ -484,10 +719,14 @@ export function HomeDashboard() {
 
   return (
     <div className="relative min-h-dvh overflow-x-hidden pb-32">
-      {/* Subtle Ambient Top Aura */}
+      {/* Subtle Ambient Top Aura (pre-faded radial gradient, zero GPU blur filter) */}
       <div
         aria-hidden="true"
-        className="orb-ambient pointer-events-none fixed -top-24 left-1/2 h-[280px] w-[440px] -translate-x-1/2 rounded-full blur-3xl opacity-80"
+        className="pointer-events-none fixed -top-24 left-1/2 h-[280px] w-[440px] -translate-x-1/2 rounded-full opacity-80"
+        style={{
+          background:
+            "radial-gradient(ellipse at center, rgba(16,185,129,0.22) 0%, rgba(6,182,212,0.08) 42%, transparent 72%)",
+        }}
       />
 
       <div className="relative z-10 mx-auto w-full max-w-md space-y-4 px-4 pt-3">
@@ -741,20 +980,33 @@ export function HomeDashboard() {
               </button>
             </div>
           ) : (
-            visibleCustomers.map((c) => (
-              <CustomerRow
-                key={c.id}
-                customer={c}
-                isExpanded={expandedId === c.id}
-                hideBalance={hideBalance}
-                language={language}
-                shopName={summary.shopName}
-                clearedLabel={copy.cleared}
-                whatsappReminderLabel={copy.whatsappReminder}
-                hisaabDekheinLabel={copy.hisaabDekhein}
-                onToggle={handleToggleCustomer}
-              />
-            ))
+            <>
+              {pagedCustomers.map((c) => (
+                <CustomerRow
+                  key={c.id}
+                  customer={c}
+                  isExpanded={expandedId === c.id}
+                  hideBalance={hideBalance}
+                  language={language}
+                  shopName={summary.shopName}
+                  clearedLabel={copy.cleared}
+                  whatsappReminderLabel={copy.whatsappReminder}
+                  hisaabDekheinLabel={copy.hisaabDekhein}
+                  onToggle={handleToggleCustomer}
+                />
+              ))}
+              {visibleCustomers.length > visibleCount && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((n) => n + CUSTOMER_PAGE_SIZE)}
+                  className="flex h-11 w-full items-center justify-center rounded-2xl border border-border bg-card text-xs font-semibold text-muted-foreground transition hover:border-emerald-500/50 hover:text-foreground"
+                >
+                  {language === "urdu"
+                    ? `مزید دکھائیں (${visibleCustomers.length - visibleCount})`
+                    : `Show more (${visibleCustomers.length - visibleCount})`}
+                </button>
+              )}
+            </>
           )}
         </section>
       </div>
@@ -765,10 +1017,7 @@ export function HomeDashboard() {
         className="fixed right-0 bottom-4 left-0 z-30 mx-auto w-full max-w-md px-4"
         dir="ltr"
       >
-        <div
-          className="flex items-center justify-between rounded-[30px] border border-border px-5 py-2.5 shadow-[0_18px_50px_rgba(0,0,0,0.45)] backdrop-blur-xl"
-          style={{ background: "var(--glass)" }}
-        >
+        <div className="flex items-center justify-between rounded-[30px] border border-border bg-card/95 px-5 py-2.5 shadow-[0_18px_50px_rgba(0,0,0,0.45)] md:backdrop-blur-xl">
           <button
             type="button"
             onClick={() => setKeyboardOpen(true)}
@@ -818,46 +1067,52 @@ export function HomeDashboard() {
         )}
       </AnimatePresence>
 
-      {/* FULL-STAGE VOICE ORB OVERLAY (Concept A) */}
-      <VoiceStageOverlay
-        open={voiceStageOpen}
-        orbMode={orbMode}
-        audioLevelRef={audioLevelRef}
-        recordingStartedAt={recordingStartedAt}
-        response={lastResponse}
-        error={agentError}
-        onClose={() => {
-          setVoiceStageOpen(false);
-          if (orbMode !== "thinking") setOrbMode("idle");
-        }}
-        onStopAndSend={stopAndSendRecording}
-        onCancelRecording={cancelRecording}
-        onStartNewRecording={() => void startVoiceRecording()}
-        onQuickFollowUp={(txt) => void dispatchAgentPayload({ text: txt })}
-        onUndo={handleUndoLast}
-      />
+      {/* FULL-STAGE VOICE ORB OVERLAY (Concept A, lazy-loaded on first open) */}
+      {(voiceStageOpen || hasOpenedVoice) && (
+        <VoiceStageOverlay
+          open={voiceStageOpen}
+          orbMode={orbMode}
+          audioLevelRef={audioLevelRef}
+          recordingStartedAt={recordingStartedAt}
+          response={lastResponse}
+          error={agentError}
+          onClose={() => {
+            setVoiceStageOpen(false);
+            if (orbMode !== "thinking") setOrbMode("idle");
+          }}
+          onStopAndSend={stopAndSendRecording}
+          onCancelRecording={cancelRecording}
+          onStartNewRecording={() => void startVoiceRecording()}
+          onQuickFollowUp={(txt) => void dispatchAgentPayload({ text: txt })}
+          onUndo={handleUndoLast}
+        />
+      )}
 
-      {/* KEYBOARD FALLBACK DRAWER */}
-      <KeyboardDrawer
-        open={keyboardOpen}
-        busy={orbMode === "thinking"}
-        onClose={() => setKeyboardOpen(false)}
-        onSubmit={handleTextCommand}
-      />
+      {/* KEYBOARD FALLBACK DRAWER (lazy-loaded on first open) */}
+      {(keyboardOpen || hasOpenedKeyboard) && (
+        <KeyboardDrawer
+          open={keyboardOpen}
+          busy={orbMode === "thinking"}
+          onClose={() => setKeyboardOpen(false)}
+          onSubmit={handleTextCommand}
+        />
+      )}
 
-      {/* PAPER KHATA PHOTO DIGITIZER */}
-      <PhotoImportModal
-        open={photoOpen}
-        onClose={() => setPhotoOpen(false)}
-        onImported={(updated, count) => {
-          setSummary(updated);
-          showToast(
-            language === "urdu"
-              ? `${count} اندراج کھاتے میں محفوظ ہو گئے`
-              : `Saved ${count} entries from register photo!`
-          );
-        }}
-      />
+      {/* PAPER KHATA PHOTO DIGITIZER (lazy-loaded on first open) */}
+      {(photoOpen || hasOpenedPhoto) && (
+        <PhotoImportModal
+          open={photoOpen}
+          onClose={() => setPhotoOpen(false)}
+          onImported={(updated, count) => {
+            setSummary(updated);
+            showToast(
+              language === "urdu"
+                ? `${count} اندراج کھاتے میں محفوظ ہو گئے`
+                : `Saved ${count} entries from register photo!`
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

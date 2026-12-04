@@ -11,35 +11,63 @@ export function AdminShopsView() {
   const { authedFetch, user } = useAuth();
   const [shops, setShops] = React.useState<AdminShopSummary[]>([]);
   const [search, setSearch] = React.useState("");
+  const [debouncedSearch, setDebouncedSearch] = React.useState("");
   const [loading, setLoading] = React.useState(true);
   const [forbidden, setForbidden] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
-  const loadShops = React.useCallback(async () => {
-    if (!user) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const qs = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
-      const res = await authedFetch(`/api/admin/shops${qs}`);
-      if (res.status === 403) {
-        setForbidden(true);
-        return;
-      }
-      const json = (await res.json()) as AdminShopsResponse & { error?: string };
-      if (!res.ok) throw new Error(json.error || "Failed to load shops.");
-      setShops(json.shops);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load shops.");
-    } finally {
-      setLoading(false);
-    }
-  }, [authedFetch, search, user]);
+  React.useEffect(() => {
+    const trimmed = search.trim();
+    if (trimmed === debouncedSearch) return;
+    const timer = setTimeout(() => {
+      setDebouncedSearch(trimmed);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search, debouncedSearch]);
 
   React.useEffect(() => {
+    if (!user) return;
+    const controller = new AbortController();
+    let active = true;
+
+    const loadShops = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const qs = debouncedSearch ? `?search=${encodeURIComponent(debouncedSearch)}` : "";
+        const res = await authedFetch(`/api/admin/shops${qs}`, { signal: controller.signal });
+        if (!active || controller.signal.aborted) return;
+        if (res.status === 403) {
+          setForbidden(true);
+          return;
+        }
+        const json = (await res.json()) as AdminShopsResponse & { error?: string };
+        if (!active || controller.signal.aborted) return;
+        if (!res.ok) throw new Error(json.error || "Failed to load shops.");
+        setShops(json.shops);
+      } catch (err) {
+        if (
+          !active ||
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load shops.");
+      } finally {
+        if (active && !controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    };
+
     void loadShops();
-  }, [loadShops]);
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [authedFetch, debouncedSearch, user]);
 
   const toggleStatus = async (shop: AdminShopSummary) => {
     const nextStatus: ShopStatus = shop.status === "suspended" ? "active" : "suspended";

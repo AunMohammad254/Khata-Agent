@@ -102,7 +102,28 @@ export interface AgentResponse {
   };
   extractedRows?: ExtractedLedgerRow[];
   updatedCustomers?: Customer[];
+  affectedCustomers?: Customer[];
+  summaryDelta?: {
+    balanceDelta: number;
+    todayVasooliDelta: number;
+    todayCreditDelta: number;
+  };
   usage?: AiTokenUsage;
+}
+
+export interface UndoTransactionResponse {
+  ok: boolean;
+  undone: boolean;
+  action?: ExecutedAction;
+  customer?: Customer;
+  summaryDelta?: {
+    balanceDelta: number;
+    todayVasooliDelta: number;
+    todayCreditDelta: number;
+  };
+  reply: string;
+  replyUrdu: string;
+  replyRoman: string;
 }
 
 export interface CustomerListResponse {
