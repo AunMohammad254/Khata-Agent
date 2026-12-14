@@ -22,6 +22,8 @@ import {
 } from "./ledger-service";
 import type {
   AgentResponse,
+  AgentStreamEvent,
+  AgentStreamStage,
   AiTokenUsage,
   Customer,
   DisambiguationOption,
@@ -592,6 +594,23 @@ function parseTranscriptAndReply(rawText: string): { transcript?: string; reply:
   return { reply: trimmed };
 }
 
+function getStageLabel(
+  stage: AgentStreamStage,
+  language: ScriptLanguage,
+  isVoice: boolean
+): string {
+  if (stage === "understanding") {
+    if (language === "urdu") {
+      return isVoice ? "آواز سمجھ رہا ہوں..." : "حکم سمجھ رہا ہوں...";
+    }
+    return isVoice ? "Awaaz samajh raha hoon..." : "Command samajh raha hoon...";
+  }
+  if (stage === "updating_ledger") {
+    return language === "urdu" ? "کھاتہ اپڈیٹ ہو رہا ہے..." : "Khata update ho raha hai...";
+  }
+  return language === "urdu" ? "جواب تیار ہو رہا ہے..." : "Jawab tayyar ho raha hai...";
+}
+
 export async function runMunshiAgent(params: {
   shopId: string;
   sessionId: string;
@@ -601,12 +620,47 @@ export async function runMunshiAgent(params: {
   aiClient?: GoogleGenAI;
   fallbackAiClient?: GoogleGenAI;
   retryConfig?: RetryConfig;
+  onEvent?: (event: AgentStreamEvent) => void;
 }): Promise<AgentResponse> {
+  const emit = (event: AgentStreamEvent) => {
+    try {
+      params.onEvent?.(event);
+    } catch {
+      // Never let stream observer errors interrupt ledger execution
+    }
+  };
+
   if (process.env.MUNSHI_MOCK_AI === "true" && !params.aiClient) {
-    return runMockMunshiAgent(params);
+    emit({
+      type: "stage",
+      stage: "understanding",
+      label: getStageLabel("understanding", params.language, Boolean(params.audio)),
+    });
+    const mockRes = await runMockMunshiAgent(params);
+    if (mockRes.transcript) {
+      emit({ type: "transcript", transcript: mockRes.transcript });
+    }
+    for (const action of mockRes.actions) {
+      const cust = mockRes.affectedCustomers?.find((c) => c.id === action.customerId);
+      emit({
+        type: "action",
+        action,
+        affectedCustomer: cust,
+      });
+    }
+    return mockRes;
   }
   if (!params.audio && !params.text?.trim()) {
     throw new Error("Either audio or text input is required.");
+  }
+
+  emit({
+    type: "stage",
+    stage: "understanding",
+    label: getStageLabel("understanding", params.language, Boolean(params.audio)),
+  });
+  if (!params.audio && params.text?.trim()) {
+    emit({ type: "transcript", transcript: params.text.trim() });
   }
 
   const primaryLocation = (process.env.GOOGLE_CLOUD_LOCATION || "global").trim();
@@ -685,6 +739,13 @@ export async function runMunshiAgent(params: {
   const usage: AiTokenUsage = { promptTokens: 0, outputTokens: 0, totalTokens: 0, modelCalls: 0 };
 
   for (let step = 0; step < 6; step++) {
+    if (step > 0) {
+      emit({
+        type: "stage",
+        stage: "replying",
+        label: getStageLabel("replying", params.language, Boolean(params.audio)),
+      });
+    }
     let res: GenerateContentResponse;
     try {
       res = await generateContentWithFailover(
@@ -733,6 +794,7 @@ export async function runMunshiAgent(params: {
       const heardMatch = res.text.trim().match(/^\[Heard:\s*([^\]]+)\]/i);
       if (heardMatch) {
         capturedVoiceTranscript = heardMatch[1].trim();
+        emit({ type: "transcript", transcript: capturedVoiceTranscript });
       }
     }
 
@@ -763,6 +825,12 @@ export async function runMunshiAgent(params: {
     let turnWriteCount = 0;
     let turnNeedsLlmSynthesis = false;
     let turnHadUnresolvedLookup = false;
+
+    emit({
+      type: "stage",
+      stage: "updating_ledger",
+      label: getStageLabel("updating_ledger", params.language, Boolean(params.audio)),
+    });
 
     // Execute calls sequentially within the turn so create_customer -> add_credit ordering stays deterministic
     for (const call of calls) {
@@ -814,11 +882,17 @@ export async function runMunshiAgent(params: {
             turnWriteCount++;
             upsertCachedCustomer(created);
             affectedCustomersMap.set(created.id, created);
-            executedActions.push({
+            const createdAction: ExecutedAction = {
               tool: "create_customer",
               summary: `New: ${created.name}`,
               customerId: created.id,
               customerName: created.name,
+            };
+            executedActions.push(createdAction);
+            emit({
+              type: "action",
+              action: createdAction,
+              affectedCustomer: created,
             });
             responsePayload = { customer: created };
             break;
@@ -840,7 +914,7 @@ export async function runMunshiAgent(params: {
             affectedCustomersMap.set(result.customer.id, result.customer);
             summaryDelta.balanceDelta += result.transaction.amount;
             summaryDelta.todayCreditDelta += result.transaction.amount;
-            executedActions.push({
+            const creditAction: ExecutedAction = {
               tool: "add_credit",
               summary: `+Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name}${result.transaction.item ? ` (${result.transaction.item})` : ""}`,
               customerId: result.customer.id,
@@ -848,6 +922,17 @@ export async function runMunshiAgent(params: {
               type: "credit",
               amount: result.transaction.amount,
               item: result.transaction.item,
+            };
+            executedActions.push(creditAction);
+            emit({
+              type: "action",
+              action: creditAction,
+              affectedCustomer: result.customer,
+              summaryDelta: {
+                balanceDelta: result.transaction.amount,
+                todayVasooliDelta: 0,
+                todayCreditDelta: result.transaction.amount,
+              },
             });
             responsePayload = {
               recorded: true,
@@ -874,13 +959,24 @@ export async function runMunshiAgent(params: {
             affectedCustomersMap.set(result.customer.id, result.customer);
             summaryDelta.balanceDelta -= result.transaction.amount;
             summaryDelta.todayVasooliDelta += result.transaction.amount;
-            executedActions.push({
+            const paymentAction: ExecutedAction = {
               tool: "record_payment",
               summary: `-Rs ${result.transaction.amount.toLocaleString("en-PK")} ${result.customer.name} (Wapas)`,
               customerId: result.customer.id,
               customerName: result.customer.name,
               type: "payment",
               amount: result.transaction.amount,
+            };
+            executedActions.push(paymentAction);
+            emit({
+              type: "action",
+              action: paymentAction,
+              affectedCustomer: result.customer,
+              summaryDelta: {
+                balanceDelta: -result.transaction.amount,
+                todayVasooliDelta: result.transaction.amount,
+                todayCreditDelta: 0,
+              },
             });
             responsePayload = {
               recorded: true,
@@ -967,12 +1063,23 @@ export async function runMunshiAgent(params: {
               } else {
                 summaryDelta.todayVasooliDelta -= undone.amount;
               }
-              executedActions.push({
+              const undoAction: ExecutedAction = {
                 tool: "undo_last",
                 summary: `Undo: Rs ${undone.amount.toLocaleString("en-PK")} ${undone.customerName}`,
                 customerId: undone.customerId,
                 customerName: undone.customerName,
                 amount: undone.amount,
+              };
+              executedActions.push(undoAction);
+              emit({
+                type: "action",
+                action: undoAction,
+                affectedCustomer: updatedCust,
+                summaryDelta: {
+                  balanceDelta: reverseDelta,
+                  todayVasooliDelta: undone.reversedType === "payment" ? -undone.amount : 0,
+                  todayCreditDelta: undone.reversedType === "credit" ? -undone.amount : 0,
+                },
               });
             } else {
               turnNeedsLlmSynthesis = true;

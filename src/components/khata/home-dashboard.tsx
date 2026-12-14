@@ -27,6 +27,7 @@ import { NumberTicker } from "@/components/ui/number-ticker";
 import { VoiceOrb, type VoiceOrbMode } from "@/components/ui/voice-orb";
 import type {
   AgentResponse,
+  AgentStreamEvent,
   Customer,
   CustomerListResponse,
   ScriptLanguage,
@@ -292,6 +293,8 @@ export function HomeDashboard() {
   const isThinkingRef = React.useRef(false);
   const [orbMode, setOrbMode] = React.useState<VoiceOrbMode>("idle");
   const [recordingStartedAt, setRecordingStartedAt] = React.useState<number | null>(null);
+  const [streamStageLabel, setStreamStageLabel] = React.useState<string | null>(null);
+  const [streamTranscript, setStreamTranscript] = React.useState<string | null>(null);
   const [lastResponse, setLastResponse] = React.useState<AgentResponse | null>(null);
   const [agentError, setAgentError] = React.useState<string | null>(null);
   const [toast, setToast] = React.useState<string | null>(null);
@@ -371,6 +374,8 @@ export function HomeDashboard() {
 
       isThinkingRef.current = true;
       setAgentError(null);
+      setStreamStageLabel(null);
+      setStreamTranscript(payload.text?.trim() || null);
       setOrbMode("thinking");
       setVoiceStageOpen(true);
 
@@ -386,47 +391,124 @@ export function HomeDashboard() {
 
         const res = await authedFetch("/api/agent", {
           method: "POST",
+          headers: { Accept: "text/event-stream, application/json" },
           body: form,
         });
-        const data = (await res.json()) as AgentResponse & {
-          error?: string;
-          retryAfterSec?: number;
-        };
-        if (res.status === 429) {
-          const retryHeader = Number(res.headers.get("Retry-After"));
-          const retrySec =
-            Number.isFinite(retryHeader) && retryHeader > 0
-              ? retryHeader
-              : typeof data.retryAfterSec === "number" && data.retryAfterSec > 0
-                ? data.retryAfterSec
-                : 30;
-          cooldownUntilRef.current = Date.now() + Math.min(retrySec, 60) * 1000;
-          throw new Error(data.error || copy.rateLimited(Math.ceil(retrySec)));
-        }
-        if (!res.ok) {
-          throw new Error(data.error || "Munshi couldn't process that command.");
+
+        let data: (AgentResponse & { error?: string; retryAfterSec?: number }) | null = null;
+        let appliedStreamDelta = false;
+        const responseContentType = res.headers.get("content-type") || "";
+
+        if (res.ok && responseContentType.includes("text/event-stream") && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          const processFrame = (rawFrame: string) => {
+            const dataLines = rawFrame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trim());
+            if (dataLines.length === 0) return;
+
+            let ev: AgentStreamEvent;
+            try {
+              ev = JSON.parse(dataLines.join("\n")) as AgentStreamEvent;
+            } catch {
+              return;
+            }
+
+            if (ev.type === "stage") {
+              setStreamStageLabel(ev.label);
+            } else if (ev.type === "transcript") {
+              setStreamTranscript(ev.transcript);
+            } else if (ev.type === "action") {
+              if (ev.affectedCustomer) {
+                appliedStreamDelta = true;
+                setSummary((prev) =>
+                  applySummaryPatch(prev, [ev.affectedCustomer!], ev.summaryDelta)
+                );
+              }
+            } else if (ev.type === "done") {
+              data = ev.response;
+            } else if (ev.type === "error") {
+              if (typeof ev.retryAfterSec === "number" && ev.retryAfterSec > 0) {
+                cooldownUntilRef.current =
+                  Date.now() + Math.min(ev.retryAfterSec, 60) * 1000;
+              }
+              throw new Error(ev.error || "Munshi couldn't process that command.");
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (value) {
+              buffer += decoder.decode(value, { stream: !done });
+              const frames = buffer.split(/\r?\n\r?\n/);
+              buffer = frames.pop() ?? "";
+              for (const frame of frames) {
+                if (frame.trim()) processFrame(frame);
+              }
+            }
+            if (done) {
+              if (buffer.trim()) processFrame(buffer);
+              break;
+            }
+          }
+
+          if (!data) {
+            throw new Error("Munshi stream ended before completing.");
+          }
+        } else {
+          data = (await res.json()) as AgentResponse & {
+            error?: string;
+            retryAfterSec?: number;
+          };
+          if (res.status === 429) {
+            const retryHeader = Number(res.headers.get("Retry-After"));
+            const retrySec =
+              Number.isFinite(retryHeader) && retryHeader > 0
+                ? retryHeader
+                : typeof data.retryAfterSec === "number" && data.retryAfterSec > 0
+                  ? data.retryAfterSec
+                  : 30;
+            cooldownUntilRef.current = Date.now() + Math.min(retrySec, 60) * 1000;
+            throw new Error(data.error || copy.rateLimited(Math.ceil(retrySec)));
+          }
+          if (!res.ok) {
+            throw new Error(data.error || "Munshi couldn't process that command.");
+          }
         }
 
-        setLastResponse(data);
+        const resolvedData: AgentResponse = data;
+        setStreamStageLabel(null);
+        setStreamTranscript(null);
+        setLastResponse(resolvedData);
         setOrbMode("idle");
-        if (data.reply) {
-          speakText(data.reply);
+        if (resolvedData.reply) {
+          speakText(resolvedData.reply);
         }
 
-        const hasMutatingAction = (data.actions ?? []).some(
-          (a) =>
-            a.tool === "add_credit" ||
-            a.tool === "record_payment" ||
-            a.tool === "create_customer" ||
-            a.tool === "undo_last"
-        );
-        if (data.affectedCustomers && data.affectedCustomers.length > 0) {
-          setSummary((prev) => applySummaryPatch(prev, data.affectedCustomers, data.summaryDelta));
-        } else if (hasMutatingAction) {
-          await loadCustomers();
+        if (!appliedStreamDelta) {
+          const hasMutatingAction = (resolvedData.actions ?? []).some(
+            (a) =>
+              a.tool === "add_credit" ||
+              a.tool === "record_payment" ||
+              a.tool === "create_customer" ||
+              a.tool === "undo_last"
+          );
+          if (resolvedData.affectedCustomers && resolvedData.affectedCustomers.length > 0) {
+            setSummary((prev) =>
+              applySummaryPatch(prev, resolvedData.affectedCustomers, resolvedData.summaryDelta)
+            );
+          } else if (hasMutatingAction) {
+            await loadCustomers();
+          }
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Agent request failed.";
+        setStreamStageLabel(null);
+        setStreamTranscript(null);
         setAgentError(msg);
         setOrbMode("idle");
       } finally {
@@ -1074,6 +1156,8 @@ export function HomeDashboard() {
           orbMode={orbMode}
           audioLevelRef={audioLevelRef}
           recordingStartedAt={recordingStartedAt}
+          streamStageLabel={streamStageLabel}
+          streamTranscript={streamTranscript}
           response={lastResponse}
           error={agentError}
           onClose={() => {

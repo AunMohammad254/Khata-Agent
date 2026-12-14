@@ -618,4 +618,51 @@ describe("Operational health & RUM Web Vitals endpoints", () => {
     );
     assert.equal(oversized.status, 413);
   });
+
+  it("streams progressive SSE events (stage, transcript, action, done) when Accept: text/event-stream is sent", async () => {
+    await postDemoSeed(
+      new Request("http://localhost/api/demo/seed", {
+        method: "POST",
+        headers: authHeaders("shop-token-a"),
+      })
+    );
+
+    const sseRes = await postAgent(
+      new Request("http://localhost/api/agent", {
+        method: "POST",
+        headers: authHeaders("shop-token-a", {
+          "content-type": "application/json",
+          accept: "text/event-stream, application/json",
+        }),
+        body: JSON.stringify({
+          text: "Ahmed Doodh Wala ne 500 ka doodh udhaar liya",
+          language: "roman",
+          sessionId: "sse-test-1",
+        }),
+      })
+    );
+
+    assert.equal(sseRes.status, 200);
+    assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
+    assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
+
+    const raw = await sseRes.text();
+    const events = raw
+      .split(/\r?\n\r?\n/)
+      .filter((frame) => frame.trim().length > 0)
+      .map((frame) => {
+        const dataLine = frame
+          .split(/\r?\n/)
+          .find((l) => l.startsWith("data:"));
+        return dataLine ? JSON.parse(dataLine.slice(5).trim()) : null;
+      })
+      .filter(Boolean);
+
+    assert.ok(events.some((e) => e.type === "stage" && e.stage === "understanding"));
+    assert.ok(events.some((e) => e.type === "action" && e.action?.tool === "add_credit"));
+    const doneEvent = events.find((e) => e.type === "done");
+    assert.ok(doneEvent);
+    assert.equal(doneEvent.response.sessionId, "sse-test-1");
+    assert.ok(doneEvent.response.actions.length >= 1);
+  });
 });
