@@ -10,7 +10,7 @@ import {
   formatRateLimitMessage,
   isUpstreamRateLimitError,
 } from "@/lib/rate-limit";
-import type { ScriptLanguage } from "@/lib/types";
+import type { AgentStreamEvent, ScriptLanguage } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -247,6 +247,115 @@ export async function POST(request: Request) {
         base64: buf.toString("base64"),
         mimeType: audioMimeType,
       };
+    }
+
+    const acceptHeader = request.headers.get("accept") || "";
+    const wantsSse = acceptHeader.includes("text/event-stream");
+
+    if (wantsSse) {
+      const encoder = new TextEncoder();
+      const formatFrame = (event: AgentStreamEvent) =>
+        encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const aiStart = Date.now();
+          let closed = false;
+          const safeEnqueue = (event: AgentStreamEvent) => {
+            if (closed) return;
+            try {
+              controller.enqueue(formatFrame(event));
+            } catch {
+              closed = true;
+            }
+          };
+
+          try {
+            const result = await runMunshiAgent({
+              shopId: auth.shopId,
+              sessionId,
+              language,
+              text,
+              audio,
+              onEvent: safeEnqueue,
+            });
+            aiMs = Date.now() - aiStart;
+            const latencyMs = Date.now() - startedAt;
+            safeEnqueue({ type: "done", response: result });
+            runInBackground(() =>
+              recordAgentTelemetry({
+                shopId,
+                kind: "agent_call",
+                source,
+                latencyMs,
+                status: "ok",
+                actions: result.actions,
+                usage: result.usage,
+              })
+            );
+          } catch (streamErr) {
+            const latencyMs = Date.now() - startedAt;
+            if (isUpstreamRateLimitError(streamErr)) {
+              const retryAfterSec = 30;
+              safeEnqueue({
+                type: "error",
+                error: formatRateLimitMessage({ window: "minute", retryAfterSec }, language),
+                code: "UPSTREAM_RATE_LIMITED",
+                retryAfterSec,
+              });
+              runInBackground(() =>
+                recordAgentTelemetry({
+                  shopId,
+                  kind: "agent_call",
+                  source,
+                  latencyMs,
+                  status: "error",
+                  errorCode: "UPSTREAM_RATE_LIMITED",
+                })
+              );
+            } else {
+              const errorCode =
+                streamErr instanceof Error ? streamErr.name || streamErr.message : "AGENT_ERROR";
+              safeEnqueue({
+                type: "error",
+                error: streamErr instanceof Error ? streamErr.message : "Agent request failed",
+                code: errorCode,
+              });
+              runInBackground(() =>
+                recordAgentTelemetry({
+                  shopId,
+                  kind: "agent_call",
+                  source,
+                  latencyMs,
+                  status: "error",
+                  errorCode,
+                })
+              );
+            }
+          } finally {
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // Stream already closed by client disconnect
+              }
+            }
+          }
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-store, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          ...rateHeaders,
+          "Server-Timing": formatServerTiming(authMs, 0, Date.now() - startedAt),
+        },
+      });
     }
 
     const aiStart = Date.now();

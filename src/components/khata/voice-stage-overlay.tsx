@@ -25,6 +25,8 @@ interface VoiceStageOverlayProps {
   audioLevelRef: React.MutableRefObject<number>;
   recordingStartedAt?: number | null;
   recordingSeconds?: number;
+  streamStageLabel?: string | null;
+  streamTranscript?: string | null;
   response: AgentResponse | null;
   error: string | null;
   onClose: () => void;
@@ -82,6 +84,8 @@ export function VoiceStageOverlay({
   audioLevelRef,
   recordingStartedAt = null,
   recordingSeconds,
+  streamStageLabel = null,
+  streamTranscript = null,
   response,
   error,
   onClose,
@@ -127,14 +131,14 @@ export function VoiceStageOverlay({
     orbMode === "listening"
       ? copy.tapToStop
       : orbMode === "thinking"
-        ? "Vertex AI · Gemini"
+        ? streamStageLabel || "Vertex AI · Gemini"
         : response?.transcript || response?.reply;
 
   const stageLabel =
     orbMode === "listening"
       ? copy.listening
       : orbMode === "thinking"
-        ? copy.thinking
+        ? streamStageLabel || copy.thinking
         : isSpeaking || orbMode === "speaking"
           ? copy.speaking
           : copy.micHint;
@@ -429,11 +433,18 @@ export function VoiceStageOverlay({
                   </div>
                 </>
               ) : (
-                <p className="text-center text-xs text-muted-foreground">
-                  {orbMode === "listening"
-                    ? '"Ahmed ne 500 ka doodh udhaar liya" · "Ali ne 300 wapas diye"'
-                    : copy.thinking}
-                </p>
+                <div className="space-y-1 text-center">
+                  {orbMode === "thinking" && streamTranscript && (
+                    <p className="text-xs font-medium text-foreground">
+                      &ldquo;{streamTranscript}&rdquo;
+                    </p>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    {orbMode === "listening"
+                      ? '"Ahmed ne 500 ka doodh udhaar liya" · "Ali ne 300 wapas diye"'
+                      : streamStageLabel || copy.thinking}
+                  </p>
+                </div>
               )}
             </motion.div>
           </div>

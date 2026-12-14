@@ -126,6 +126,39 @@ export interface UndoTransactionResponse {
   replyRoman: string;
 }
 
+export type AgentStreamStage = "understanding" | "updating_ledger" | "replying";
+
+export type AgentStreamEvent =
+  | {
+      type: "stage";
+      stage: AgentStreamStage;
+      label: string;
+    }
+  | {
+      type: "transcript";
+      transcript: string;
+    }
+  | {
+      type: "action";
+      action: ExecutedAction;
+      affectedCustomer?: Customer;
+      summaryDelta?: {
+        balanceDelta: number;
+        todayVasooliDelta: number;
+        todayCreditDelta: number;
+      };
+    }
+  | {
+      type: "done";
+      response: AgentResponse;
+    }
+  | {
+      type: "error";
+      error: string;
+      code?: string;
+      retryAfterSec?: number;
+    };
+
 export interface CustomerListResponse {
   shopName: string;
   totalBaqi: number;
